@@ -224,6 +224,7 @@ from v_dance.encoders.battle_mechanics import (  # noqa: F401
     attacker_weather, aura_mult, field_auras,     # 2026-10-02 mega audit gap 4: Mega Sol + Fairy/Dark Aura
 )
 from v_dance.encoders import mega_preview as _MP  # v20 (2026-10-02, mega audit gap 2): the mega preview block
+from v_dance.encoders import calc_bridge as _CB  # B2 (general-strength plan): the official damage calculator (OFF)
 from v_dance.encoders.action_codec import (  # noqa: F401
     ABILITY_ID_REL, ABILITY_KNOWN_REL, ITEM_ID_REL, MOVE_ID_RELS, OPP_HEADS,
     _ABILITY_BLOCK_REL, _ALLY_KINDS, _CHOICE_ITEMS, _CHOOSABLE_SINGLE, _FIRST_TURN_ONLY,
@@ -271,11 +272,15 @@ class VodStateEncoder:
         vec = enc.encode_snapshot(snap, turn=1)   # shape (STATE_DIM,)
     """
 
-    def __init__(self, belief: Optional[BeliefState] = None, level: int = 50):
+    def __init__(self, belief: Optional[BeliefState] = None, level: int = 50,
+                 damage_calc: Optional[bool] = None):
         self.state_dim  = STATE_DIM
         self.action_dim = ACTION_DIM
         self.belief     = belief   # accepted for signature compatibility
         self.level      = level
+        # B2 (general-strength plan): the official damage calculator behind the damage-band channels — OFF unless
+        # asked (this argument, else VD_ENCODER_DAMAGE_CALC); see calc_bridge.
+        self.damage_calc = _CB.enabled_by_default() if damage_calc is None else bool(damage_calc)
 
     # ══════════════════════════════════════════════════════════════════════════
     # OFFLINE PATH — parsed / belief-enriched VOD JSON
@@ -289,6 +294,8 @@ class VodStateEncoder:
         Accepts plain vod_parser output; belief_state.fill_blanks() enrichment
         (stats_estimate / belief / known_moves) is used when present.
         """
+        if self.damage_calc and not _CB.active():    # B2: the calculator's two passes (calc_bridge) wrap this call
+            return _CB.encode_with_calc(self.encode_snapshot, snap, turn, fmt)
         vec = np.zeros(STATE_DIM, dtype=np.float32)
         cursor = 0
 
@@ -688,7 +695,12 @@ class VodStateEncoder:
                    "speed_parts": (_est.get("spe"), (mon.get("boosts") or {}).get("spe", 0) or 0,
                                    _canon(mon.get("status")) or "", bool(side_tailwind)),
                    "ground_args": (resolve_item_json(mon)[0], bool(vol.get("levitating")),
-                                   bool(vol.get("force_grounded")) or gravity, abil_id)}
+                                   bool(vol.get("force_grounded")) or gravity, abil_id),
+                   # B2: the calculator's view of this attacker (helper-only; parity twin of the live att_ctx) —
+                   # the CURRENT forme (the parser renames a mega'd mon); none for a transformed mon
+                   "calc": (_CB.identity(None if mon.get("is_transformed") else mon.get("species"), _att_item,
+                                         abil_id, mon.get("boosts"), mon.get("status"), _est, fainted_allies)
+                            if _CB.active() else None)}
         slots = move_slots_for_mon(mon)
         _mv_args = []                                   # v20: (slot, name, confidence, pp_used) for the preview
         for m_idx in range(NUM_MOVES):
@@ -979,6 +991,12 @@ class VodStateEncoder:
                     _bp, _Aov, (d.get("def") if (_hits_def ^ _wr) else d.get("spd")),
                     d.get("hp"), d.get("hp_frac"), _tmult,
                     _stab, _spread, _sit, hits_min=_hmin, hits_max=_hmax)   # v11 A1: multi-hit
+                if _CB.active():   # B2: the official calculator behind the same channels (parity twin of live)
+                    _cb = _CB.band(_ac.get("calc"), _ac.get("hp_frac"), _mid, d.get("calc"), d.get("hp_frac"),
+                                   _CB.field(_field_weather, _terrain, gravity, _ac.get("wonder_room"),
+                                             d.get("screen_phys"), d.get("screen_spec"), _ac.get("auras")))
+                    if _cb is not None:
+                        dmin, dmax = _cb
             else:
                 # empty slot OR defender-ability immunity OR priority-block (Psychic Terrain /
                 # Dazzling-class vs a boosted-priority move) → 0 damage

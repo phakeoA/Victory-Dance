@@ -1,0 +1,9 @@
+{
+  "name": "vdance-damage-calc",
+  "private": true,
+  "description": "Victory-Dance damage-calculator sidecar: the official Smogon damage calculator (@smogon/calc, the engine Showdex uses) behind the encoder's damage inputs, the same pinned version in self-play, the ladder bot and the offline encoder.",
+  "license": "MIT",
+  "dependencies": {
+    "@smogon/calc": "0.12.0"
+  }
+}

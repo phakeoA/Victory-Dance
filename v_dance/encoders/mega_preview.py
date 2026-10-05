@@ -322,6 +322,9 @@ def mega_defender_profile(d: Optional[dict], view: Optional[dict], field_weather
     if view.get("weight"):
         m["weight"] = view["weight"]
     m.update(assault_vest=False, evio=False, resist_berry=None, evasion_item=False, ring_target=False)
+    if d.get("calc"):                                          # B2: the calculator is asked about the FORME itself
+        from v_dance.encoders.calc_bridge import forme_identity
+        m["calc"] = forme_identity(d["calc"], view)
     ga = d.get("ground_args")                                   # (item, levitating, force-grounded|gravity, ability)
     if ga is not None:
         levit, force = bool(ga[1]), bool(ga[2])
@@ -354,6 +357,9 @@ def mega_att_ctx(ac: Optional[dict], view: Optional[dict], field_weather=None) -
         c["weight"] = view["weight"]
     c.update(life_orb=False, choice=False, expert_belt=False, type_boost=None, scope_lens=False,
              loaded_dice=False, wide_lens=False)
+    if ac.get("calc"):                                         # B2: the calculator is asked about the FORME itself
+        from v_dance.encoders.calc_bridge import forme_identity
+        c["calc"] = forme_identity(ac["calc"], view)
     if ab in _AURA_ABILITIES:
         c["auras"] = field_auras(set(ac.get("auras") or ()) | {ab})
     if ab == "victorystar":

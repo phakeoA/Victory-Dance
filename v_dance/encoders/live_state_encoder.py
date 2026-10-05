@@ -65,6 +65,8 @@ from v_dance.encoders.encoder_layout import (
     MEGA_PREVIEW_FEATURES, MEGA_PREVIEW_MON_FEATURES, MEGA_PREVIEW_PER_MOVE, _MV_SIGNED, _MV_BAND_MAX, _MV_FIRST,
 )
 from v_dance.encoders import damage_mechanics as _DMG
+# B2 (general-strength plan): the official damage calculator behind the damage-band channels (OFF by default)
+from v_dance.encoders import calc_bridge as _CB
 from v_dance.parser.vod_parser.battle_models import volatile_flags
 
 
@@ -204,6 +206,40 @@ def is_mega_forme_live(mon, dex=None) -> bool:
     return any(stats == cur for b in bases for stats in by_base.get(b, ()))
 
 
+_MEGA_FORMES_BY_BASE: dict = {}    # id(dex) -> {base species id: [(mega forme id, its baseStats)]}
+
+
+def mega_forme_id_live(mon, dex=None) -> Optional[str]:
+    """The dex id of the Mega forme ``mon`` is CURRENTLY in ('tyranitarmega', 'absolmegaz' …), else None — the
+    forme ``is_mega_forme_live`` detects (poke-env keeps ``mon.species`` at the base forme after a mega; the
+    calculator needs the forme). B2: the damage calculator's species for a mega'd mon."""
+    if dex is None:
+        dex = _default_live_pokedex()
+    if not dex or to_id_str is None or getattr(mon, "transformed", False):
+        return None
+    base = to_id_str(_base_species_of(mon))
+    cur = getattr(mon, "base_stats", None)
+    if not base or not cur:
+        return None
+    cur = dict(cur)
+    key = id(dex)
+    by_base = _MEGA_FORMES_BY_BASE.get(key)
+    if by_base is None:
+        by_base = {}
+        for k, e in dex.items():
+            if "Mega" not in (e.get("forme") or ""):
+                continue
+            stats, b = e.get("baseStats"), to_id_str(e.get("baseSpecies") or "")
+            if stats and b:
+                by_base.setdefault(b, []).append((to_id_str(e.get("name") or k), dict(stats)))
+        _MEGA_FORMES_BY_BASE[key] = by_base
+    for b in (base, to_id_str((dex.get(base) or {}).get("baseSpecies") or base)):
+        for fid, stats in by_base.get(b, ()):
+            if stats == cur:
+                return fid
+    return None
+
+
 def _battle_format(battle) -> Optional[str]:
     """The battle's format id (poke-env) — picks the regulation's mega-stone shares; None = the active format."""
     for attr in ("format", "_format"):
@@ -287,18 +323,22 @@ class LiveStateEncoder:
         level: int = 50,
         own_username: Optional[str] = None,
         own_team=None,
+        damage_calc: Optional[bool] = None,
     ):
         self.state_dim  = STATE_DIM
         self.action_dim = ACTION_DIM
         self.belief     = belief   # opponent stat estimates on the live path
         self.level      = level
+        # B2 (general-strength plan): the official damage calculator behind the damage-band channels — OFF unless
+        # asked (this argument, else VD_ENCODER_DAMAGE_CALC); the spliced offline encoder below follows the switch.
+        self.damage_calc = _CB.enabled_by_default() if damage_calc is None else bool(damage_calc)
 
         # Offline encoder used for the gap-#6 opponent splice: when encode() is
         # given an opp_snapshot (the opponent side reconstructed from the public
         # protocol log via vod_parser, the SAME path training uses), the opp byte
         # ranges are produced by this encoder so live == train for the opponent
         # even when poke-env merges a duplicate-species illusion.
-        self._vod_enc = VodStateEncoder(belief=belief, level=level)
+        self._vod_enc = VodStateEncoder(belief=belief, level=level, damage_calc=self.damage_calc)
 
         # Session identity for live own-side resolution (see resolve_own_role).
         # own_team may be a Showdown team paste (str) or a species list; a
@@ -402,6 +442,8 @@ class LiveStateEncoder:
         private |request| data a replay/log-reconstruction lacks).  When omitted,
         encode() degrades to poke-env's opponent view (the prior behaviour).
         """
+        if self.damage_calc and not _CB.active():    # B2: the calculator's two passes (calc_bridge) wrap this call
+            return _CB.encode_with_calc(self.encode, battle, opp_snapshot)
         if not _HAS_POKE_ENV:
             raise RuntimeError(
                 "poke-env is not installed — the live encode(battle) path is "
@@ -471,7 +513,7 @@ class LiveStateEncoder:
             _levit, _fg = _pvf["levitating"], _pvf["force_grounded"]
             _fg_g = _fg or _gravity            # v11 C.2e: Gravity grounds everything (isGrounded-first)
             grounded = _is_grounded(types, _ab, _it, _levit, _fg_g)
-            return {"types": types,
+            prof = {"types": types,
                     "def": est.get("def"), "spd": est.get("spd"),
                     # #08 parity: NO max_hp fallback — the offline _defender_profile uses est.get("hp")
                     # with no fallback (battle_mechanics.py), so hp=None -> damage band (0,0). For an
@@ -522,6 +564,10 @@ class LiveStateEncoder:
                     "assault_vest": _it == "assaultvest",
                     "evio": _it == "eviolite" and _DMG.is_nfe(getattr(mon, "species", None)),
                     "resist_berry": _RESIST_BERRY_TYPE.get(_it)}
+            if _CB.active():      # B2: the calculator's view of this defender (helper-only; parity twin of offline)
+                prof["calc"] = _CB.identity(self._calc_species(mon), _it, _ab, getattr(mon, "boosts", None),
+                                            getattr(mon, "status", None), est)
+            return prof
 
         own_enemy = [_prof(_oa[0] if len(_oa) > 0 else None, False),
                      _prof(_oa[1] if len(_oa) > 1 else None, False)]
@@ -880,6 +926,14 @@ class LiveStateEncoder:
         (e.g. Charizard-Mega-Y → 'charizard', Zoroark-Hisui → 'zoroark')."""
         return (getattr(mon, "base_species", None) or getattr(mon, "species", "") or "")
 
+    def _calc_species(self, mon: "Pokemon") -> Optional[str]:
+        """B2: the species the damage calculator is asked about — the CURRENT forme (a mega'd mon's Mega forme,
+        which poke-env does not put in ``mon.species``); None for a transformed mon (the offline twin does the same,
+        so both keep the hand-written band there)."""
+        if getattr(mon, "transformed", False):
+            return None
+        return mega_forme_id_live(mon, getattr(self, "_pokedex", None)) or getattr(mon, "species", None)
+
     def _is_mega_forme(self, mon: "Pokemon") -> bool:
         """Whether the mon is CURRENTLY mega-evolved (gap #5).
 
@@ -1188,7 +1242,11 @@ class LiveStateEncoder:
                                    getattr(getattr(mon, "status", None), "name", None) or "",
                                    bool(side_tailwind)),
                    "ground_args": (self._live_item(mon, is_own)[0], vf["levitating"],
-                                   vf["force_grounded"] or gravity, abil_id)}
+                                   vf["force_grounded"] or gravity, abil_id),
+                   # B2: the calculator's view of this attacker (helper-only; parity twin of the offline att_ctx)
+                   "calc": (_CB.identity(self._calc_species(mon), _it, abil_id, getattr(mon, "boosts", None),
+                                         getattr(mon, "status", None), _est, fainted_allies)
+                            if _CB.active() else None)}
         for m_idx in range(NUM_MOVES):
             if m_idx < len(move_list):
                 self._write_move(vec, i, move_list[m_idx], mon, enemy_defenders, att_ctx,
@@ -1552,6 +1610,12 @@ class LiveStateEncoder:
                     _bp, _Aov, (d.get("def") if (_hits_def ^ _wr) else d.get("spd")),
                     d.get("hp"), d.get("hp_frac"), _tmult,
                     _stab, _spread, _sit, hits_min=_hmin, hits_max=_hmax)   # v11 A1: multi-hit
+                if _CB.active():   # B2: the official calculator behind the same channels (parity twin of offline)
+                    _cb = _CB.band(_ac.get("calc"), _ac.get("hp_frac"), _mid, d.get("calc"), d.get("hp_frac"),
+                                   _CB.field(_field_weather, _terrain, gravity, _ac.get("wonder_room"),
+                                             d.get("screen_phys"), d.get("screen_spec"), _ac.get("auras")))
+                    if _cb is not None:
+                        dmin, dmax = _cb
             else:
                 # empty slot OR defender-ability immunity OR priority-block (Psychic Terrain /
                 # Dazzling-class vs a boosted-priority move) → 0 damage (parity with offline)

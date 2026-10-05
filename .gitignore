@@ -40,6 +40,8 @@ artifacts/
 v_dance/selfplay/replays/
 # Pokémon Showdown local server (cloned by setup.sh — not part of this repo)
 pokemon-showdown/
+# the damage-calculator sidecar's npm packages (package.json + package-lock.json pin them; `npm ci` restores)
+tools/damage_calc/node_modules/
 
 # agent memory index archive (not project source)
 memory_before.md

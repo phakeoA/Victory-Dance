@@ -11,6 +11,7 @@ import math
 import numpy as np
 import re
 from v_dance.encoders import damage_mechanics as _DMG
+from v_dance.encoders import calc_bridge as _CB     # B2: the damage calculator's view of a defender (OFF by default)
 from pathlib import Path
 from typing import Optional
 from v_dance.encoders.champions_move_overrides import CHAMP_ACC, CHAMP_BP, CHAMP_TYPE
@@ -410,7 +411,7 @@ def _defender_profile(mon: Optional[dict], side_screens: tuple = (False, False),
     grounded = _is_grounded(types, _active_ab, _item, _levit, _fg_g)
     _dex_sp = (mon["transformed_into"] if (mon.get("is_transformed") and mon.get("transformed_into"))
                else mon.get("species"))
-    return {"types": types, "def": est.get("def"), "spd": est.get("spd"), "hp": est.get("hp"),
+    prof = {"types": types, "def": est.get("def"), "spd": est.get("spd"), "hp": est.get("hp"),
             "spe": est.get("spe"),          # v20: helper-only (mega preview)
             # v20 helper-only: the mega preview recomputes speed / grounding for the forme from these
             "speed_parts": (est.get("spe"), (mon.get("boosts") or {}).get("spe", 0) or 0,
@@ -447,6 +448,11 @@ def _defender_profile(mon: Optional[dict], side_screens: tuple = (False, False),
             "assault_vest": _item == "assaultvest",
             "evio": _item == "eviolite" and _DMG.is_nfe(_dex_sp),
             "resist_berry": _RESIST_BERRY_TYPE.get(_item)}
+    if _CB.active():   # B2: the calculator's view of this defender (helper-only; parity twin of the live _prof) —
+        #                the CURRENT forme (the parser renames a mega'd mon); none for a transformed mon
+        prof["calc"] = _CB.identity(None if mon.get("is_transformed") else mon.get("species"), _item, _active_ab,
+                                    mon.get("boosts"), mon.get("status"), est)
+    return prof
 
 
 # B1.2b weather-speed abilities → the weather they double speed in. ⚠ These key on the RAW poke-env /
