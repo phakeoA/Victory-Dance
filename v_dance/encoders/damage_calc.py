@@ -41,6 +41,16 @@ _NODE_CANDIDATES = (
 Raw = Tuple[int, int, int, int]       # (min damage, max damage, defender current HP, defender max HP)
 
 
+def pinned_version() -> Optional[str]:
+    """The @smogon/calc version tools/damage_calc/package.json pins (no process started) — part of the training
+    cache key when the encoders use the calculator (training/encoded_cache.folder_fingerprint)."""
+    try:
+        deps = json.loads((CALC_DIR / "package.json").read_text(encoding="utf-8")).get("dependencies") or {}
+        return deps.get("@smogon/calc")
+    except (OSError, ValueError):
+        return None
+
+
 def find_node() -> Optional[str]:
     """``VD_DAMAGE_CALC_NODE``, else the project's own Node, else the system's; None when there is none."""
     env = os.environ.get("VD_DAMAGE_CALC_NODE", "").strip()

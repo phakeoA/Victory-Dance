@@ -65,6 +65,7 @@ def preflight_args(args, root: Path):
     a.keep_snapshots = 0
     a.cover_kinds = True
     a.panel_battles = 4                    # one 4-game pairing vs each panel checkpoint per gen
+    a.heldout_battles = 4                  # 2026-10-05 B5b: and vs each held-out panel member
     a.panel_patience = 0
     a.preflight = "off"
     a.preflight_only = False
@@ -94,7 +95,7 @@ def check(fresh: Optional[dict], resumed: Optional[dict], *, hof_on: bool = Fals
           panel_names: Optional[List[str]] = None, drill_on: bool = False,
           pressure_on: bool = False, tp_learn_on: bool = False,
           learner_tp_on: bool = False, mega_hold_on: bool = False,
-          reward_v2_on: bool = False) -> Tuple[List[str], List[str], dict]:
+          reward_v2_on: bool = False, heldout_names: Optional[List[str]] = None) -> Tuple[List[str], List[str], dict]:
     """``(problems, warnings, played)`` from the two run results. Any problem = FAIL."""
     problems: List[str] = []
     warns: List[str] = []
@@ -134,6 +135,9 @@ def check(fresh: Optional[dict], resumed: Optional[dict], *, hof_on: bool = Fals
         for name in panel_names or ():
             if int(((r.panel or {}).get(name) or (0, 0))[1]) <= 0:
                 problems.append(f"gen {r.generation}: panel opponent {name} finished 0 games")
+        for name in heldout_names or ():                # 2026-10-05 B5b
+            if int(((getattr(r, "heldout", None) or {}).get(name) or (0, 0))[1]) <= 0:
+                problems.append(f"gen {r.generation}: held-out panel member {name} finished 0 games")
     if hof_on and not any((r.hof or {}).get("reason") not in (None, "thin_pool_skip") for r in recs + rrecs):
         warns.append("the Hall-of-Fame check never ran (needs 2 past champions) — not exercised")
     if register_on and not arm_names:
@@ -210,6 +214,22 @@ def check(fresh: Optional[dict], resumed: Optional[dict], *, hof_on: bool = Fals
                          "was not exercised")
         if st and not any(float(s.get("kappa", 1.0)) < 1.0 for s in st):
             warns.append("reward v2: the field-credit fade never ran (κ stayed 1)")
+    for res, label in ((fresh, "fresh"), (resumed, "resumed")):   # 2026-10-05 B5a: the learner's damage calculator
+        if not (res or {}).get("damage_calc"):
+            continue
+        from v_dance.encoders.calc_bridge import kept_share
+        for s in (res or {}).get("calc") or []:
+            g = s.get("generation")
+            enc = sum(int(s.get(k, 0) or 0) for k in ("encodes_one_pass", "encodes_two_pass", "encodes_unavailable"))
+            if enc <= 0:
+                problems.append(f"{label} gen {g}: the learner is set to the damage calculator but collection counted "
+                                f"no calculator encode (the switch did not reach the players)")
+            elif int(s.get("encodes_unavailable", 0) or 0) > 0:
+                problems.append(f"{label} gen {g}: {s['encodes_unavailable']} encodes found NO calculator in their "
+                                f"process (a worker without Node / the npm package)")
+            elif kept_share(s) > 0.01:
+                problems.append(f"{label} gen {g}: {kept_share(s):.1%} of the calculator's bands kept the hand-written "
+                                f"value (fallbacks {s.get('band_fallbacks', 0)})")
     return problems, warns, played
 
 
@@ -285,7 +305,9 @@ def run_preflight(args, launch_fn) -> bool:
                                     tp_learn_on=bool(getattr(args, "tp_learn", False)),
                                     learner_tp_on=bool(getattr(args, "learner_tp", None)),
                                     mega_hold_on=_mega_hold_on(args),
-                                    reward_v2_on=bool(getattr(args, "reward_v2", False)))
+                                    reward_v2_on=bool(getattr(args, "reward_v2", False)),
+                                    heldout_names=[str(p).partition("=")[0]
+                                                   for p in (getattr(args, "heldout_panel", None) or [])])
     mins = (time.perf_counter() - t0) / 60.0
     print("\n" + "=" * 78)
     print(f"PREFLIGHT {'PASS' if not problems else 'FAIL'} in {mins:.1f} min")

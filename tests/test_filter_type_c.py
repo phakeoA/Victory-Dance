@@ -123,6 +123,30 @@ def test_run_quarantine_mode_moves_instead_of_deleting(tmp_path):
     assert set(scan(tmp_path)) == {"good.html"}                     # _excluded never rescanned
 
 
+def test_a_session_run_touches_only_that_sessions_replays_and_merges_the_manifest(tmp_path):
+    # 2026-10-06 (USER): the bot's exit run checks only its own session, not the whole folder
+    _seed(tmp_path)
+    run(tmp_path, apply=False)                                      # the full manifest: 3 entries
+    sid = "20261006-135210-28836"
+    (tmp_path / f"{sid}_good.html").write_text(_html(_real_game()), encoding="utf-8")
+    (tmp_path / f"{sid}_ff.html").write_text(
+        _html(_header() + ["|turn|1", "|-message|X forfeited.", "|win|VictoriousDancing"]), encoding="utf-8")
+    m = run(tmp_path, apply=True, pattern=f"{sid}_*.html")
+    assert set(m) == {f"{sid}_good.html", f"{sid}_ff.html"}           # only the session was scanned
+    assert not (tmp_path / f"{sid}_ff.html").exists()                 # its junk deleted
+    assert (tmp_path / "ff.html").exists() and (tmp_path / "broken.html").exists()   # others untouched
+    saved = json.loads((tmp_path / "type_c_manifest.json").read_text(encoding="utf-8"))
+    assert set(saved) == {"good.html", "ff.html", "broken.html", f"{sid}_good.html", f"{sid}_ff.html"}
+    assert saved[f"{sid}_ff.html"]["removed"] is True and saved["ff.html"]["removed"] is False
+
+
+def test_the_bot_exit_run_is_limited_to_its_session():
+    import inspect
+    from v_dance.online import bot
+    src = inspect.getsource(bot.run)
+    assert '_filter_type_c(_tc, apply=True, pattern=f"{session_id}_*.html")' in src
+
+
 # ── the bulk_parse_replays pipeline gate (junk can never become corpus JSONL) ──
 def test_bulk_parse_junk_gate(tmp_path):
     from v_dance.datatools.bulk_parse_replays import _junk_status, _purge_stale_exports

@@ -52,6 +52,8 @@ def save_snapshot(path, *, actor_critic, trainer, league, history,
         "rng_state": trainer.rng.bit_generator.state,
         "updates": trainer.updates, "warmups": trainer.warmups,
         "league": league.to_obj(), "history": history.to_obj(), "seed": seed,
+        # 2026-10-05 B5a: the damage numbers the learner plays + learns with (not part of the state dict)
+        "damage_calc": getattr(actor_critic.policy, "_damage_calc", False) is True,
         # configs are recorded for provenance; the run uses the live (CLI) configs.
         "ppo_cfg": asdict(ppo_cfg) if ppo_cfg is not None else None,
         "train_cfg": asdict(train_cfg) if train_cfg is not None else None,
@@ -87,6 +89,8 @@ def load_into(path, *, actor_critic, trainer, device: str = "cpu"):
         _LU.upgrade_optimizer_state(snap["actor_opt"], _order(trainer.actor_opt))
         _LU.upgrade_optimizer_state(snap["critic_opt"], _order(trainer.critic_opt))
     actor_critic.load_state_dict(snap["ac_state"])
+    if "damage_calc" in snap:                  # 2026-10-05 B5a (older snapshots: the base checkpoint's numbers)
+        actor_critic.policy._damage_calc = bool(snap["damage_calc"])
     trainer.actor_opt.load_state_dict(snap["actor_opt"])
     trainer.critic_opt.load_state_dict(snap["critic_opt"])
     trainer.rng.bit_generator.state = snap["rng_state"]

@@ -274,3 +274,39 @@ def stats() -> dict:
     if calc is not None:
         out["calc"] = calc.stats()
     return out
+
+
+# ── B5a: one stretch's counts (a generation's collection) for the run log ────────────────────────────────────
+def snapshot() -> dict:
+    """A copy of ``COUNTS``; ``since(snapshot())`` later = the counts of everything encoded in between."""
+    return dict(COUNTS)
+
+
+def since(before: dict) -> dict:
+    """The counts added since ``before`` (a ``snapshot``), zeros dropped."""
+    out = {}
+    for k, v in COUNTS.items():
+        d = int(v) - int(before.get(k, 0))
+        if d:
+            out[k] = d
+    return out
+
+
+def kept_share(counts: dict) -> float:
+    """The share of asked bands that kept the hand-written value — no answer (``band_fallbacks``) or no calculator
+    in the process (``band_unavailable``). A healthy calculator keeps this ~0; ``band_no_identity`` (a transformed
+    mon) is by design and not counted."""
+    kept = int(counts.get("band_fallbacks", 0)) + int(counts.get("band_unavailable", 0))
+    asked = int(counts.get("bands", 0)) + int(counts.get("band_unavailable", 0))
+    return kept / asked if asked else 0.0
+
+
+def summary(counts: dict) -> str:
+    """One run-log line for a stretch's counts ('' when nothing encoded with the switch on)."""
+    enc = sum(int(counts.get(k, 0)) for k in ("encodes_one_pass", "encodes_two_pass", "encodes_unavailable"))
+    if not enc:
+        return ""
+    return (f"damage calc: {enc} encodes (two-pass {int(counts.get('encodes_two_pass', 0))} · no calculator "
+            f"{int(counts.get('encodes_unavailable', 0))}) · bands {int(counts.get('bands', 0))} · kept hand-written "
+            f"{kept_share(counts):.2%} (fallbacks {int(counts.get('band_fallbacks', 0))} · no calculator "
+            f"{int(counts.get('band_unavailable', 0))}) · no identity {int(counts.get('band_no_identity', 0))}")

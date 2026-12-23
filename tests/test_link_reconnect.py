@@ -286,6 +286,56 @@ def test_relogin_runs_when_the_reloaded_tab_is_not_named():
     assert any("NOT logged in" in line or "re-login FAILED" in line for line in logs)
 
 
+def test_reconnect_resends_the_avatar_once_logged_in():
+    # 2026-10-06 (USER: the avatars switched after the one reconnect): a new connection gets the server's default
+    w, page, host, clock, logs = _watch(avatar="cynthia")
+    ws = object()
+    w.on_ws_open(ws)
+    w.on_ws_close(ws)
+    asyncio.run(w.tick())
+    assert _sends(page, "/avatar") == ["cynthia"]
+    assert any("avatar re-sent after the reconnect: cynthia" in line for line in logs)
+
+
+def test_reconnect_resends_the_CURRENT_avatar_a_mid_session_pick_included():
+    cur = {"a": "cynthia"}
+    w, page, host, clock, logs = _watch(avatar=lambda: cur["a"])
+    ws = object()
+    w.on_ws_open(ws)
+    cur["a"] = "elesa"                      # the USER picked another one in the bot's browser
+    w.on_ws_close(ws)
+    asyncio.run(w.tick())
+    assert _sends(page, "/avatar") == ["elesa"]
+
+
+def test_no_avatar_configured_sends_nothing_and_not_logged_in_sends_nothing():
+    for kw in ({}, {"avatar": ""}, {"avatar": lambda: None}):
+        w, page, *_ = _watch(**kw)
+        ws = object()
+        w.on_ws_open(ws)
+        w.on_ws_close(ws)
+        asyncio.run(w.tick())
+        assert _sends(page, "/avatar") == [], kw
+    w, page, *_ = _watch(page=FakePage(named=False), avatar="cynthia")   # the re-login failed: not now
+    ws = object()
+    w.on_ws_open(ws)
+    w.on_ws_close(ws)
+    asyncio.run(w.tick())
+    assert _sends(page, "/avatar") == []
+
+
+def test_a_failing_avatar_resend_never_breaks_the_reconnect():
+    def boom():
+        raise RuntimeError("env gone")
+    w, page, host, clock, logs = _watch(avatar=boom)
+    ws = object()
+    w.on_ws_open(ws)
+    w.on_ws_close(ws)
+    asyncio.run(w.tick())
+    assert any("avatar re-send failed (non-fatal)" in line for line in logs)
+    assert any("LINK RECONNECTED" in line for line in logs) and w.closed_at is None
+
+
 def test_banner_and_status_shape():
     w, *_ = _watch()
     assert "link watchdog ACTIVE" in w.banner() and "auto-reconnect ON" in w.banner()
@@ -771,3 +821,84 @@ def test_an_ad_socket_gets_no_handlers_and_never_feeds_frames():
     assert set(sd.handlers) == {"framereceived", "close", "socketerror", "framesent"}
     assert ad.handlers == {}                         # no close → no reconnect; no frames → no feed, no raw clock
     assert w.ws is sd
+
+
+# ── 2026-10-05: a CLOSED browser ends the bot (the 09-29 zombie retried every 20 s forever) ─────────────────────
+class TargetClosedError(Exception):          # named like Playwright's; the bot matches it by name, never imports it
+    pass
+
+
+class GonePage(FakePage):
+    """A browser the USER closed: every navigation raises TargetClosedError; ``closed`` = what is_closed reports."""
+
+    def __init__(self, closed=False):
+        super().__init__()
+        self.closed = closed
+
+    def is_closed(self):
+        return self.closed
+
+    async def reload(self, **_kw):
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+    async def goto(self, url, **_kw):
+        raise TargetClosedError("Target page, context or browser has been closed")
+
+
+def test_a_closed_browser_stops_the_bot_instead_of_retrying_forever():
+    gone = []
+    w, page, host, clock, logs = _watch(page=GonePage(), client_url=CLIENT, on_gone=lambda: gone.append(1))
+    ws = object()
+    w.on_ws_open(ws)
+    w.on_ws_close(ws)                        # closing the window closes the socket first
+    asyncio.run(w.tick())
+    assert w.gone and gone == [1]
+    assert any("BROWSER IS GONE (TargetClosedError while reconnecting)" in line for line in logs)
+    assert not any("retrying after" in line for line in logs)
+    for _ in range(3):                       # past every cooldown: nothing is ever retried, on_gone never repeats
+        clock.t += 21
+        asyncio.run(w.tick())
+    assert page.reloads == 0 and page.gotos == [] and gone == [1]
+    assert sum("reconnecting (#" in line for line in logs) == 1
+
+
+def test_a_closed_tab_is_noticed_on_the_tick_before_any_reconnect():
+    gone = []
+    w, page, host, clock, logs = _watch(page=GonePage(closed=True), on_gone=lambda: gone.append(1))
+    asyncio.run(w.tick())
+    assert w.gone and gone == [1] and page.evals == []
+    assert not any("LINK DOWN" in line for line in logs)
+
+
+def test_an_ordinary_failed_reload_still_retries():
+    w, page, host, clock, logs = _watch(page=FakePage(fail_reloads=1), on_gone=lambda: pytest.fail("not gone"))
+    ws = object()
+    w.on_ws_open(ws)
+    w.on_ws_close(ws)
+    asyncio.run(w.tick())
+    assert not w.gone and w.closed_at is not None
+    assert any("reconnect FAILED" in line for line in logs)
+
+
+def test_the_watchdog_task_ends_once_the_browser_is_gone():
+    async def main():
+        w, page, host, clock, logs = _watch(page=GonePage(closed=True))
+        await asyncio.wait_for(w.run(interval_s=0.01), timeout=2.0)   # returns by itself — no stop event needed
+        assert w.gone
+    asyncio.run(main())
+
+
+def test_the_browsers_disconnected_event_sets_the_bots_stop():
+    class FakeBrowser:
+        def __init__(self):
+            self.handlers = {}
+
+        def on(self, event, fn):
+            self.handlers[event] = fn
+
+    b, stop, logs = FakeBrowser(), asyncio.Event(), []
+    pob.stop_when_browser_closes(b, stop, logs.append)
+    assert set(b.handlers) == {"disconnected"} and not stop.is_set()
+    b.handlers["disconnected"](b)
+    b.handlers["disconnected"](b)            # a second event is not logged twice
+    assert stop.is_set() and logs == ["[online] the bot's browser closed — stopping the bot"]

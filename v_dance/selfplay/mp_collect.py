@@ -93,6 +93,10 @@ class WorkerResult:
     kind_games: dict = field(default_factory=dict)   # finished games per league.opp_key (preflight coverage)
     drill_rows: list = field(default_factory=list)   # 2026-10-02: per-game logs for the drill scoreboard
     pressure_stats: dict = field(default_factory=dict)   # opponents' drill-pressure fired / taken (NOT source_counts)
+    # 2026-10-05 B5a: the damage calculator's counts over this batch (calc_bridge.since; NOT source_counts) and our
+    # [wins, decided games] per league.opp_key (the per-opponent W/L line — B4's exploiters vs their target)
+    calc_stats: dict = field(default_factory=dict)
+    opp_wl: dict = field(default_factory=dict)
 
 
 def _spec_from_sample(sample, team_a: str, team_b: str, n: int, uid: int, gen: int) -> ChunkSpec:
@@ -181,6 +185,8 @@ def merge_results(results) -> WorkerResult:
     kinds: Counter = Counter()
     rows: list = []
     pstats: Counter = Counter()
+    cstats: Counter = Counter()
+    wl: dict = {}
     for r in results:
         if r is None:
             continue
@@ -191,8 +197,27 @@ def merge_results(results) -> WorkerResult:
         kinds.update(getattr(r, "kind_games", None) or {})
         rows.extend(getattr(r, "drill_rows", None) or [])
         pstats.update(getattr(r, "pressure_stats", None) or {})
+        cstats.update(getattr(r, "calc_stats", None) or {})
+        for k, (w, n) in (getattr(r, "opp_wl", None) or {}).items():
+            acc = wl.setdefault(k, [0, 0])
+            acc[0] += int(w)
+            acc[1] += int(n)
     return WorkerResult(trajectories=trajs, source_counts=dict(sc), pfsp=pfsp, n_games=games,
-                        kind_games=dict(kinds), drill_rows=rows, pressure_stats=dict(pstats))
+                        kind_games=dict(kinds), drill_rows=rows, pressure_stats=dict(pstats),
+                        calc_stats=dict(cstats), opp_wl=wl)
+
+
+def opp_wl_line(opp_wl: dict) -> str:
+    """'vs opponents: <name> W/N (x %) · …' from a merged ``opp_wl`` (clone / scripted keys shortened to the
+    checkpoint's folder / the anchor kind), most-played first; '' when empty."""
+    parts = []
+    for k, (w, n) in sorted((opp_wl or {}).items(), key=lambda kv: -kv[1][1]):
+        if not n:
+            continue
+        kind, _, ref = str(k).partition(":")
+        name = (Path(ref).parent.name or ref) if kind == "clone" and ref else (ref or kind)
+        parts.append(f"{name} {int(w)}/{int(n)} ({100.0 * w / n:.1f} %)")
+    return ("vs opponents: " + " · ".join(parts)) if parts else ""
 
 
 def _drill_rows(our, opp, our_trajs: dict, spec: "ChunkSpec") -> List[dict]:
@@ -285,6 +310,7 @@ async def _collect_specs(ac, specs: List[ChunkSpec], *, tau: float, seed: int,
     kind_games: Counter = Counter()
     drill_rows: list = []
     pressure_stats: Counter = Counter()
+    opp_wl: dict = {}
     _spawn_fn = play_spawned or _play_spawned_real
 
     async def _run(spec: ChunkSpec):
@@ -325,6 +351,11 @@ async def _collect_specs(ac, specs: List[ChunkSpec], *, tau: float, seed: int,
             trajectories.extend(our_trajs.values())
             games["n"] += len(our_trajs)
             kind_games[opp_key(spec.kind, spec.opp_ref)] += len(our_trajs)
+            _wl = opp_wl.setdefault(opp_key(spec.kind, spec.opp_ref), [0, 0])   # B5a/B4: our W/L per opponent
+            for _t in our_trajs.values():
+                if _t.meta.won is not None and getattr(_t.meta, "terminal_type", None) != "fallback":
+                    _wl[0] += 1 if _t.meta.won else 0
+                    _wl[1] += 1
             if getattr(spec, "score", False):            # 2026-10-02 drills: the logs go home for the scoreboard
                 try:
                     drill_rows.extend(_drill_rows(our, opp, our_trajs, spec))
@@ -353,7 +384,7 @@ async def _collect_specs(ac, specs: List[ChunkSpec], *, tau: float, seed: int,
     await run_jobs([lambda s=s: _run(s) for s in specs], workers=async_workers)
     return WorkerResult(trajectories=trajectories, source_counts=dict(source_counts), pfsp=pfsp,
                         n_games=games["n"], kind_games=dict(kind_games), drill_rows=drill_rows,
-                        pressure_stats=dict(pressure_stats))
+                        pressure_stats=dict(pressure_stats), opp_wl=opp_wl)
 
 
 def _build_players_real(ac, spec: ChunkSpec, tau: float, seed: int, team_chooser, live_dir=None,
@@ -420,9 +451,11 @@ def _build_players_real(ac, spec: ChunkSpec, tau: float, seed: int, team_chooser
     if spec.kind == "latest":
         opp = _sp(tb, 1, opp_name, opp_team=ta)
     elif spec.kind in ("snapshot", "clone"):
-        # 2026-10-03: a league SNAPSHOT of a picker-in-the-loop run plays with its co-trained picker (None → shared)
+        # 2026-10-03: a league SNAPSHOT of a picker-in-the-loop run plays with its co-trained picker (None → shared);
+        # 2026-10-05 (B4): a CLONE too when it has one — a frozen run checkpoint used as a clone (the exploiters'
+        # target, the exploiters themselves) keeps its pair; the BC clones have no pair sidecar → the shared picker
         from v_dance.selfplay.tp_learning import paired_tp_for
-        _otc = (paired_tp_for(spec.opp_ref) if spec.kind == "snapshot" else None) or team_chooser
+        _otc = paired_tp_for(spec.opp_ref) or team_chooser
         opp = R.make_player(opp_name, tb, model_path=spec.opp_ref,
                             team_chooser_path=_otc, max_concurrent_battles=_mcb,
                             port=port,
@@ -472,11 +505,15 @@ def worker_collect(payload):
     _logging.getLogger("websockets").setLevel(_logging.ERROR)
     ckpt, specs, tau, seed, team_chooser, battle_timeout, async_workers, live_dir, save_replays, port = payload
     ac = _worker_ac(ckpt)
-    return asyncio.run(_collect_specs(
+    from v_dance.encoders import calc_bridge as _CB
+    _calc0 = _CB.snapshot()                        # B5a: this batch's damage-calculator counts (persistent worker)
+    res = asyncio.run(_collect_specs(
         ac, specs, tau=tau, seed=seed, team_chooser=team_chooser,
         battle_timeout=battle_timeout, async_workers=async_workers,
         build_players=_build_players_real, live_dir=live_dir, save_replays=save_replays,
         port=port))
+    res.calc_stats = _CB.since(_calc0)
+    return res
 
 
 # ── real process-pool backend (task #14b.2b) ───────────────────────────────────
@@ -627,7 +664,8 @@ def collect_with_pool(ac, league, n_games: int, *, team_pool, ckpt_path,
                       opp_draw: str = "largest_remainder",
                       learner_tp: Optional[str] = None, learner_tp_tau: float = 1.0,
                       learner_tp_eps: float = 0.0, mega_hold: Optional[dict] = None,
-                      reward_v2: bool = False):
+                      reward_v2: bool = False,
+                      result_sink: Optional[Callable[["WorkerResult"], None]] = None):
     """Multiprocess analogue of ``generation.collect_with_league`` (task #14b.2).
 
     Plans the batch + samples the league in the MAIN process (race-free), freezes the current
@@ -689,6 +727,11 @@ def collect_with_pool(ac, league, n_games: int, *, team_pool, ckpt_path,
         _accepts = False
     raw = submit_fn(payloads, on_result=_on_result) if _accepts else submit_fn(payloads)
     merged = merge_results(raw)
+    if result_sink is not None:                          # 2026-10-05 B5a: calc counts + per-opponent W/L → the run log
+        try:
+            result_sink(merged)
+        except Exception:
+            log.warning("collection result sink failed (non-fatal)", exc_info=True)
     if drill_sink is not None:                           # 2026-10-02 drills: the logs → the main-process scoreboard
         try:
             drill_sink(merged.drill_rows, merged.pressure_stats)

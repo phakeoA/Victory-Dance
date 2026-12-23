@@ -37,6 +37,7 @@ from v_dance.selfplay.gate import (  # noqa: F401,E402
     HoFConfig, cluster_hof_suspects, hall_of_fame_gate,
     aggregate_scripted, aggregate_prev_best, operator_alert, plateau_stop,
     PANEL_PREFIX, panel_pooled, panel_passed, panel_stop, best_panel_generation,
+    HELDOUT_PREFIX, heldout_top,
     GenerationRecord, GenerationHistory, GenConfig,
 )
 # Phase-2 HoF LIVE orchestration (pure gate logic stays in gate.py); re-exported so existing
@@ -113,6 +114,7 @@ def run_generation(
     restore_fn: Optional[Callable] = None, cleanup_fn: Optional[Callable] = None,
     hof_eval_fn: Optional[Callable] = None,
     status=None, cfg: GenConfig = GenConfig(), keep_fn: Optional[Callable] = None,
+    heldout_fn: Optional[Callable] = None,
 ) -> dict:
     """Run ONE generation. Injected live steps:
       * ``collect_fn(actor_critic, league, gen) -> (trajectories, source_counts)``
@@ -178,6 +180,8 @@ def run_generation(
     pbw, pbg = aggregate_prev_best(results)
     panel = {k[len(PANEL_PREFIX):]: (int(w), int(f)) for k, (w, f) in results.items()
              if str(k).startswith(PANEL_PREFIX)} or None
+    heldout = {k[len(HELDOUT_PREFIX):]: (int(w), int(f)) for k, (w, f) in results.items()   # 2026-10-05 B5b
+               if str(k).startswith(HELDOUT_PREFIX)} or None
     mirror_rate = (pbw / pbg) if pbg else None
     have_champion = history.best_path is not None
 
@@ -246,10 +250,16 @@ def run_generation(
                            scripted_wins=sw, scripted_games=sg, model_elo=elo,
                            verdict=verdict, promoted=promoted, update_stats=update_stats,
                            champion_elo=history.champion_elo, hof=hof_stats, reason=hof_reason,
-                           panel=panel)
+                           panel=panel, heldout=heldout)
     history.add(rec)
+    # 2026-10-05 B5b: a generation entering the held-out TOP 3 is copied out of the evictable league (heldout_fn)
+    if heldout_fn is not None and heldout and gen in [g for g, *_ in heldout_top(history)]:
+        try:
+            heldout_fn(candidate, gen)
+        except Exception:
+            log.warning("could not keep the held-out top-3 candidate %s", candidate, exc_info=True)
     return {"generation": gen, "verdict": verdict, "promoted": promoted,
-            "reason": hof_reason, "panel": panel,
+            "reason": hof_reason, "panel": panel, "heldout": heldout,
             "scripted_win_rate": (sw / sg) if sg else None, "model_elo": elo,
             "champion_elo": history.champion_elo, "mirror_win_rate": mirror_rate,
             "league_size": len(league.snapshots), "gate": gate_stats, "hof": hof_stats,
@@ -275,6 +285,10 @@ def print_generation_report(rep: dict) -> None:
         per = "  ".join(f"{n} {pw}/{pf}" for n, (pw, pf) in rep["panel"].items())
         print(f"        PANEL {w}/{f} = {w / f * 100 if f else 0:.1f}%"
               f" {'BEATS THE PANEL' if panel_passed(rep['panel']) else '(not above 50 % yet)'} | {per}")
+    if rep.get("heldout"):                            # 2026-10-05 B5b: the held-out panel (the bundle's yardstick)
+        w, f = panel_pooled(rep["heldout"])
+        per = "  ".join(f"{n} {pw}/{pf}" for n, (pw, pf) in rep["heldout"].items())
+        print(f"        HELD-OUT {w}/{f} = {w / f * 100 if f else 0:.1f}% | {per}")
     if rep.get("drill"):                               # 2026-10-02: the drill scoreboard
         from v_dance.selfplay.drills import format_gen_line
         print("        " + format_gen_line(rep["drill"]))
@@ -733,6 +747,71 @@ def server_recycle_index(done: int, restart_server_every: int, n_servers: int):
     return (done // stride - 1) % k
 
 
+def split_clone_pins(league_clones) -> Tuple[List[str], Dict[str, Tuple[str, ...]]]:
+    """``--league-clones`` items are ``CKPT`` or ``CKPT@TEAM[+TEAM…]`` (2026-10-05, general-strength B4: the
+    exploiters' frozen target plays ONLY the served team). Returns the checkpoint paths (in order) and the pins
+    ``{path: (team, …)}``."""
+    paths: List[str] = []
+    pins: Dict[str, Tuple[str, ...]] = {}
+    for item in league_clones or ():
+        p, sep, teams = str(item).partition("@")
+        paths.append(p)
+        if sep:
+            t = tuple(x for x in teams.split("+") if x.strip())
+            if not t:
+                raise ValueError(f"--league-clones {item!r}: '@' needs at least one team name")
+            pins[p] = t
+    return paths, pins
+
+
+def apply_learner_damage_calc(ac, damage_calc: Optional[bool], *, resumed: bool = False,
+                              probe: Optional[Callable[[], Optional[str]]] = None) -> bool:
+    """2026-10-05 B5a (general-strength plan): the LEARNER's damage numbers. ``--damage-calc`` / ``--no-damage-calc``
+    set them; without the flag the learner keeps what its start checkpoint was trained on (a resume: what the
+    snapshot recorded). Every saved generation is stamped with it (``ActorCritic.state_checkpoint``), so the run's
+    snapshots, the re-test and serving encode it the same way; frozen opponents keep their own (their checkpoint's
+    stamp / marker). ON needs a WORKING calculator — else the run would train on the hand-written numbers while
+    believing otherwise — so ``probe`` (default: ask the sidecar one question; returns the version or None) must
+    answer, or the launch stops (exit 2). Returns the learner's setting."""
+    from v_dance.play import model_io as _MIO
+    before = _MIO.model_uses_calc(ac.policy)
+    if damage_calc is not None:
+        if resumed and bool(damage_calc) != before:
+            print(f"[resume] ⚠ --{'' if damage_calc else 'no-'}damage-calc CHANGES the learner's damage numbers "
+                  f"mid-run ({'calculator' if before else 'hand-written'} → "
+                  f"{'calculator' if damage_calc else 'hand-written'})", file=sys.stderr)
+        ac.policy._damage_calc = bool(damage_calc)
+    on = _MIO.model_uses_calc(ac.policy)
+    if not on:
+        print("   damage numbers (B5a): the learner uses the HAND-WRITTEN numbers"
+              + (" (its start checkpoint's)" if damage_calc is None else " (--no-damage-calc)"))
+        return False
+    version = (probe or _probe_damage_calc)()
+    if not version:
+        print("[gen] FATAL: the learner is set to the official damage calculator but it does not answer here "
+              "(Node + tools/damage_calc: `npm ci`; VD_DAMAGE_CALC=0 disables it) — refusing to train on the "
+              "hand-written numbers by accident", file=sys.stderr)
+        sys.exit(2)
+    print(f"   DAMAGE NUMBERS (B5a): the learner uses the OFFICIAL CALCULATOR (@smogon/calc {version})"
+          + (" (--damage-calc)" if damage_calc else " (its start checkpoint's)")
+          + "; every frozen opponent keeps the numbers it was trained on; a 'damage calc:' line per generation")
+    return True
+
+
+def _probe_damage_calc() -> Optional[str]:
+    """The calculator's version when it answers one known question in this process, else None."""
+    try:
+        from v_dance.encoders.damage_calc import get_damage_calc
+        c = get_damage_calc()
+        if c is None:
+            return None
+        r = c.query([{"a": {"species": "tyranitar"}, "d": {"species": "rillaboom"}, "move": "rockslide"}])
+        return c.version if r and r[0] is not None else None
+    except Exception:
+        log.warning("damage-calculator probe failed", exc_info=True)
+        return None
+
+
 def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                          archive_dir, eval_team_pool=None,
                          gen_cfg: GenConfig = GenConfig(), ppo_cfg=None,
@@ -754,7 +833,9 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                          register_prefix: str = "era5b_g",
                          bandit_config=None, drill=None,
                          learner_tp=None, tp_learn: bool = False, tp_cfg=None,
-                         mega_hold=None, reward_v2: bool = False) -> dict:
+                         mega_hold=None, reward_v2: bool = False,
+                         damage_calc: Optional[bool] = None,
+                         heldout=None, heldout_battles: int = 100, heldout_pins=None) -> dict:
     """Run real generations end-to-end (collect via the league -> PPO update -> gauntlet
     eval -> promotion gate -> admit/refresh/revert), RESUMABLY (3c.4 / #20): a PER-GENERATION
     snapshot (``snap_gen{N}.pt`` in ``archive/sub_checkpoints/``) is written after every generation, so a later run
@@ -777,6 +858,7 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
     import time as _time
 
     import v_dance.play.run_local_battle as R
+    from v_dance.encoders import calc_bridge as _CB
     from v_dance.rl.actor_critic import ActorCritic
     from v_dance.rl.trainer import PPOTrainer
     from v_dance.selfplay import mp_collect as MP
@@ -804,6 +886,9 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
     # submit, after the server is up — and is torn down in the finally. procs=1 keeps the asyncio
     # path verbatim (zero behaviour change).
     _mp = bool(collect_procs and int(collect_procs) > 1)
+    if heldout and not _mp:                            # 2026-10-05 B5b: so does the held-out panel
+        print("[gen] FATAL: --heldout-panel needs --collect-procs >= 2", file=sys.stderr)
+        sys.exit(2)
     if panel and not _mp:                              # the panel rides the multiprocess eval batch
         print("[gen] FATAL: --panel needs --collect-procs >= 2 (its games run in parallel on the worker "
               "pool; the single-process path has no panel)", file=sys.stderr)
@@ -894,6 +979,8 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
         if _gone:
             print(f"[resume] ⚠ dropped {len(_gone)} league member(s) whose checkpoint no longer exists: "
                   f"{', '.join(s.snapshot_id for s in _gone)} (league={len(league.snapshots)})")
+    _learner_calc = apply_learner_damage_calc(ac, damage_calc, resumed=_resume_path is not None)
+    calc_stats: list = []                              # 2026-10-05 B5a: per-gen damage-calculator counts (collection)
     # 2026-10-03 the TEAM PICKER IN THE LOOP (v_dance/selfplay/tp_learning.py): the learner picks with tp_state["path"]
     # + explores (Stage 1); with tp_learn the picker trains on each generation's results and is saved per gen as
     # <archive>/tp/tp_gen{N}.pt (Stage 2). The eval / panel play every candidate with ITS picker.
@@ -940,19 +1027,33 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                  if _end is not None and _full else "field credit NEVER fades (open-ended run)")
               + " · the picker gets the same terminal value, no field credit")
     if league_clones:                                  # league P1 (2026-09-30): behaviour-cloned human opponents
-        league.clones = tuple(str(p) for p in league_clones)
+        _paths, _pins = split_clone_pins(league_clones)
+        league.clones = tuple(_paths)
         league.cfg.clone_frac = float(clone_frac)
         print(f"[league] {len(league.clones)} clone opponent(s) at {league.cfg.clone_frac:.0%} of games")
         league.clone_teams = {}
         if clone_own_teams:                            # an archetype clone plays ITS archetype's pool teams
             from v_dance.selfplay.build_clone import clone_archetype, clone_team_map
-            league.clone_teams = {k: tuple(v) for k, v in clone_team_map(league.clones, team_pool).items()}
+            league.clone_teams = {k: tuple(v) for k, v in clone_team_map(league.clones, team_pool).items()
+                                  if k not in _pins}
             for c in league.clones:
+                if c in _pins:
+                    continue
                 a, n = clone_archetype(c), len(league.clone_teams.get(c, ()))
                 print(f"[league]   {Path(c).parent.name}: "
                       + (f"archetype {a} -> {n} pool team(s)" if n else
                          "no archetype -> the pairing's team" if a is None else
                          f"archetype {a} -> NO pool team of its own, uses the pairing's team"))
+        if _pins:                                      # 2026-10-05 B4: a PINNED clone (CKPT@TEAM[+TEAM]) plays only these
+            import v_dance.play.run_local_battle as _RLB
+            for c, teams in _pins.items():
+                for t in teams:
+                    _RLB.resolve_team_path(t)          # a typo'd team exits HERE, not hours into the run
+                league.clone_teams[c] = tuple(teams)
+                from v_dance.selfplay.tp_learning import paired_tp_for as _ptp
+                _tp = _ptp(c)
+                print(f"[league]   {Path(c).parent.name}: PINNED to {' + '.join(teams)} · picker "
+                      + (f"its own pair {Path(_tp).parent.name}/{Path(_tp).name}" if _tp else "the shared one"))
     league.cover_kinds = bool(cover_kinds)             # preflight: rotate through every opponent
     stop = RS.StopController(max_hours=max_hours)
     status = LiveStatus(archive / "status.json", min_interval=0.5)   # live feed; throttled (3c.8c)
@@ -986,6 +1087,7 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
             # loop exits. The finer per-chunk drain is the asyncio path's (stop_check → run_jobs).
             _ckpt = MP.mp_ckpt_path(archive, gen)
             _coll_live = _gen_kind_dir(live_run_dir, gen, "replays")
+            _merged: dict = {}                         # 2026-10-05 B5a: calc counts + per-opponent W/L of this batch
             try:
                 trajs, src = MP.collect_with_pool(
                     ac_, lg, gen_cfg.n_games, team_pool=team_pool, ckpt_path=_ckpt,
@@ -1010,7 +1112,10 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                     learner_tp=tp_state["path"], learner_tp_tau=_tp_cfg.tau, learner_tp_eps=_tp_cfg.eps,
                     # 2026-10-03 mega-hold exploration (None = off, byte-identical)
                     mega_hold=(mega_hold.to_spec() if _mh_on else None),
-                    reward_v2=bool(reward_v2))                   # 2026-10-04 (False = v1, byte-identical)
+                    reward_v2=bool(reward_v2),                   # 2026-10-04 (False = v1, byte-identical)
+                    result_sink=lambda m: _merged.__setitem__("m", m))
+                _calc_gen = dict(getattr(_merged.get("m"), "calc_stats", None) or {})
+                _wl_gen = dict(getattr(_merged.get("m"), "opp_wl", None) or {})
             finally:
                 # ALWAYS drop the per-gen ckpt — even if collection raised (Ctrl-C lands inside the
                 # blocking submit) — else a full-weight file orphans each crashed gen (review fix).
@@ -1020,6 +1125,7 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                     pass
         else:
             coll_ac = ac_.inference_copy("cpu") if device != "cpu" else ac_
+            _calc0 = _CB.snapshot()                    # B5a: this process encodes every game here
             trajs, src = asyncio.run(collect_with_league(
                 coll_ac, lg, gen_cfg.n_games, team_pool=team_pool, tau=tau_gen,
                 seed=seed + gen * 1000, matchup_seed=gen, team_chooser=team_chooser,
@@ -1027,6 +1133,7 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                 live_dir=_gen_kind_dir(live_run_dir, gen, "replays"), save_replays=save_replays,
                 own_team=own_team, own_mirror_frac=own_mirror_frac, opp_weights=opp_weights,
                 name_salt=str(gen)))   # 22d: gen-keyed account names
+            _calc_gen, _wl_gen = _CB.since(_calc0), {}
         dt = _time.perf_counter() - t0
         thru["games"] += gen_cfg.n_games
         thru["secs"] += dt
@@ -1036,6 +1143,19 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
         # wall-clock; the measurement that gates the 3c.8b/c optimisations).
         print(f"   throughput: {gen_cfg.n_games} games in {dt:.1f}s = {gpm:.1f} games/min "
               f"(avg {avg:.1f}/min, {len(trajs)} trajs)")
+        # 2026-10-05 B5a: the damage calculator's health over this collection + our W/L per opponent
+        calc_stats.append({"generation": gen, **_calc_gen})
+        _cl = _CB.summary(_calc_gen)
+        if _cl:
+            print("        " + _cl)
+        if _learner_calc and (int(_calc_gen.get("encodes_unavailable", 0)) > 0 or _CB.kept_share(_calc_gen) > 0.01
+                              or not _cl):
+            print(f"        ⚠ DAMAGE CALCULATOR UNHEALTHY this generation (the learner is set to it): "
+                  f"{_cl or 'no calculator encode was counted'} — bands that kept the hand-written value trained "
+                  f"the learner on the OLD numbers", file=sys.stderr)
+        _wll = MP.opp_wl_line(_wl_gen)
+        if _wll:
+            print("        " + _wll)
         if _mh_on:                                     # 2026-10-03 the mega-hold exploration's readout
             _mhs = {"generation": gen, **MH.summarize_trajectories(trajs)}
             mh_stats.append(_mhs)
@@ -1103,7 +1223,11 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                 own_team=own_team,               # W2: own seat vs the eval pool, mirror own-vs-own
                 panel=panel, panel_battles=panel_battles,   # 10-01: the fixed PANEL, same parallel batch
                 panel_team_pool=panel_team_pool,
-                candidate_team_chooser=tp_state["path"])  # 2026-10-03: the pair (None = the shared picker)
+                candidate_team_chooser=tp_state["path"],  # 2026-10-03: the pair (None = the shared picker)
+                # 2026-10-05 B5b: the HELD-OUT panel — the candidate on its own team (the ladder shape), pinned
+                # opponents on theirs; every opponent with its own picker + damage numbers
+                heldout=heldout, heldout_battles=heldout_battles, heldout_own_team=own_team,
+                heldout_pins=heldout_pins)
             out = (results, GA.model_elo(results))
             _eval_label = f"{int(collect_procs)} procs"
         else:
@@ -1156,6 +1280,21 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
             _sh.copy2(tp_state["path"], _tdst)
             TPL.record_pair(dst, _tdst)
             print(f"        PANEL PASS -> its picker: {_tdst.relative_to(archive).as_posix()}")
+
+    def heldout_fn(candidate_path, gen):
+        # 2026-10-05 B5b: a generation in the held-out TOP 3 is copied out of the evictable league into heldout_top/
+        # (never pruned; the re-test reads it), with its picker; one that later drops out of the top 3 stays
+        import shutil as _sh
+        dst = archive / "heldout_top" / f"gen{gen}.pt"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        _sh.copy2(candidate_path, dst)
+        _tdst = None
+        if tp_state["path"] and Path(tp_state["path"]).exists():
+            _tdst = archive / "heldout_top" / f"tp_gen{gen}.pt"
+            _sh.copy2(tp_state["path"], _tdst)
+            TPL.record_pair(dst, _tdst)
+        print(f"        HELD-OUT TOP 3 -> kept {dst.relative_to(archive).as_posix()}"
+              + (" + its picker" if _tdst else ""))
 
     def restore_fn(ac_, path):
         ac_.restore_from(path)        # reload champion policy + critic (collapse recovery)
@@ -1263,7 +1402,8 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                                  eval_fn=eval_fn, save_fn=save_fn, restore_fn=restore_fn,
                                  cleanup_fn=cleanup_fn,
                                  hof_eval_fn=(hof_run if gen_cfg.hof.enabled else None),
-                                 status=status, cfg=gen_cfg, keep_fn=(keep_fn if panel else None))
+                                 status=status, cfg=gen_cfg, keep_fn=(keep_fn if panel else None),
+                                 heldout_fn=(heldout_fn if heldout else None))
             if drill is not None:                      # 2026-10-02: the drill scoreboard, scored in MAIN
                 _rows, _ps = _drill_gen.pop(rep["generation"], ([], {}))
                 try:
@@ -1276,6 +1416,15 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
                 if history.records:
                     history.records[-1].drill = _sb
             print_generation_report(rep)
+            if rep.get("heldout"):                    # 2026-10-05 B5b: the score log the top-3 re-test reads
+                try:
+                    import json as _json
+                    _hw, _hf = panel_pooled(rep["heldout"])
+                    with open(archive / "heldout_scores.jsonl", "a", encoding="utf-8") as _f:
+                        _f.write(_json.dumps({"generation": rep["generation"], "wins": _hw, "games": _hf,
+                                              "per": {k: list(v) for k, v in rep["heldout"].items()}}) + "\n")
+                except OSError:
+                    pass
             if register_arms and rep.get("promoted"):
                 # W2: hand the PROMOTED snapshot to the serve-side bandit as an argmax arm, so the
                 # LADDER judges it after the next bot restart (the retire rule bounds a regression
@@ -1355,10 +1504,15 @@ def run_live_generations(ckpt, *, n_generations=None, team_pool, team_chooser,
         print(f"  PANEL    : best gen {_bp[0]} at {_bp[1] * 100:.1f}% over {_bp[2]} games; beat the panel: "
               f"{_passed if _passed else 'NO generation'}  (curve: "
               f"{[(r.generation, round(panel_pooled(r.panel)[0] / max(1, panel_pooled(r.panel)[1]) * 100)) for r in history.records if r.panel]})")
+    _ht = heldout_top(history)
+    if _ht:                                             # 2026-10-05 B5b
+        print(f"  HELD-OUT : the top 3 (the re-test candidates, in heldout_top/): "
+              + " · ".join(f"gen {g} {r * 100:.1f}% of {n}" for g, r, n in _ht)
+              + f"  (curve: {[(r.generation, round(panel_pooled(r.heldout)[0] / max(1, panel_pooled(r.heldout)[1]) * 100)) for r in history.records if r.heldout]})")
     return {"history": history, "league": league, "reports": reports,
             "snapshot": str(_latest) if _latest else None,
             "tp": tp_state["stats"], "tp_path": tp_state["path"], "mega_hold": mh_stats,
-            "reward_v2": rv2_stats}
+            "reward_v2": rv2_stats, "damage_calc": _learner_calc, "calc": calc_stats}
 
 
 # ── offline dry-run demo (no server): the loop logic over synthetic generations ─
@@ -1454,6 +1608,28 @@ def parse_panel(items) -> dict:
             sys.exit(2)
         out[name] = path
     return out
+
+
+def parse_pinned_panel(items, flag: str = "--heldout-panel") -> Tuple[dict, dict]:
+    """2026-10-05 B5b: ``NAME=CKPT[@TEAM] ...`` -> (``{name: path}``, ``{name: team}``): a member with ``@TEAM`` always
+    plays that team (the frozen d39 / g18 on the served team they were trained on); one without plays random pool
+    teams. A missing checkpoint or team is a launch-time error (exit 2)."""
+    panel, pins = {}, {}
+    for it in items or ():
+        spec, at, team = str(it).partition("@")
+        name, sep, path = spec.partition("=")
+        if not sep or not name or not path or (at and not team):
+            print(f"[gen] FATAL: {flag} item {it!r} is not NAME=CHECKPOINT[@TEAM]", file=sys.stderr)
+            sys.exit(2)
+        if not Path(path).exists():
+            print(f"[gen] FATAL: {flag} {name}: checkpoint not found: {path}", file=sys.stderr)
+            sys.exit(2)
+        if team:
+            import v_dance.play.run_local_battle as _RLB
+            _RLB.resolve_team_path(team)               # exits loudly on a typo'd team
+            pins[name] = team
+        panel[name] = path
+    return panel, pins
 
 
 def _resolve_picker_pair(args) -> None:
@@ -1637,6 +1813,12 @@ def _launch_live_core(args):
               f"concurrent, ~{round(args.collect_procs * 0.6, 1)}GB RAM) — GIL-free per process "
               f"(probe 14a ~5x). [supersedes --collect-workers]")
     _panel = parse_panel(getattr(args, "panel", None))
+    _heldout, _heldout_pins = parse_pinned_panel(getattr(args, "heldout_panel", None))   # 2026-10-05 B5b
+    if _heldout:
+        print(f"   HELD-OUT PANEL (B5b): every gen also plays {getattr(args, 'heldout_battles', 100)} games vs EACH of "
+              + ", ".join(n + (f"@{_heldout_pins[n]}" if n in _heldout_pins else " (pool teams)") for n in _heldout)
+              + f" - the learner on {getattr(args, 'own_team', None) or 'random pool teams'}; never trained against; "
+                "the top 3 by it are kept in <archive>/heldout_top/")
     _panel_pool = None
     if _panel:
         import v_dance.play.run_local_battle as _R
@@ -1679,6 +1861,9 @@ def _launch_live_core(args):
         learner_tp=getattr(args, "learner_tp", None), tp_learn=bool(getattr(args, "tp_learn", False)),
         tp_cfg=_tp_cfg_from_args(args), mega_hold=_mega_hold_cfg_from_args(args),
         reward_v2=bool(getattr(args, "reward_v2", False)),
+        damage_calc=getattr(args, "damage_calc", None),
+        heldout=_heldout or None, heldout_battles=int(getattr(args, "heldout_battles", 100) or 0),
+        heldout_pins=_heldout_pins or None,
         snapshot_path=args.snapshot, max_hours=args.hours)
 
 
@@ -2103,6 +2288,12 @@ if __name__ == "__main__":
                     help="a MIRROR collapse (the candidate losing the one-team mirror to the frozen champion) only "
                          "HOLDS instead of reverting — the learner is never reset by it. The scripted-collapse revert "
                          "stays. Use with --panel (the fair yardstick); 10-01: the mirror reverted a panel-passing gen.")
+    ap.add_argument("--heldout-panel", nargs="+", default=None, metavar="NAME=CKPT[@TEAM]",
+                    help="2026-10-05 (general-strength B5b): a HELD-OUT panel the run never trains against - every gen "
+                         "plays --heldout-battles games vs each, the learner on --own-team, a member with @TEAM on that "
+                         "team (else random pool teams); a per-gen HELD-OUT line, <archive>/heldout_scores.jsonl, the "
+                         "top 3 copied to <archive>/heldout_top/ (the re-test candidates). Needs --collect-procs >= 2")
+    ap.add_argument("--heldout-battles", type=int, default=100, help="held-out games vs EACH member per generation")
     ap.add_argument("--panel-battles", type=int, default=100,
                     help="panel games vs EACH panel checkpoint per generation (default 100; 4 per team pairing)")
     ap.add_argument("--panel-patience", type=int, default=5,
@@ -2153,6 +2344,11 @@ if __name__ == "__main__":
                          "it from the two team sheets; fades to 0 over the run's last third) + every reward × 1/1.2; "
                          "the picker gets the same terminal value. Needs --collect-procs >= 2. Default OFF = the ±1 "
                          "reward, byte-identical.")
+    ap.add_argument("--damage-calc", action=argparse.BooleanOptionalAction, default=None,
+                    help="2026-10-05 (general-strength B5a): the LEARNER's damage-band numbers — --damage-calc = the "
+                         "official calculator (@smogon/calc, tools/damage_calc), --no-damage-calc = the hand-written "
+                         "ones; default = what --ckpt was trained on. Saved generations carry it; every frozen "
+                         "opponent keeps its own (checkpoint stamp / damage_calc.json marker)")
     ap.add_argument("--preflight", default="auto", choices=["auto", "on", "off"],
                     help="before the real run, play a ~minutes-long mini run through every code path "
                          "(3 gens + a resume, every opponent incl. each clone, promote, HoF, save) and "
@@ -2166,7 +2362,9 @@ if __name__ == "__main__":
     # ── Phase-2 Hall-of-Fame breadth veto (sec 16) ────────────────────────────
     ap.add_argument("--league-clones", nargs="+", default=None,
                     help="league P1: behaviour-cloned HUMAN opponent checkpoints (build_clone: nemesis / "
-                         "archetype clones), drawn uniformly for --clone-frac of the games")
+                         "archetype clones), drawn uniformly for --clone-frac of the games. CKPT@TEAM[+TEAM] "
+                         "(2026-10-05) PINS that opponent to those teams (e.g. a frozen target on the served team); "
+                         "a clone with a pair sidecar plays with its own picker")
     ap.add_argument("--clone-frac", type=float, default=0.3,
                     help="share of games vs --league-clones (ignored without clones; default 0.3 = "
                          "the design's archetype 30 %%; the nemesis counts as a human-style clone)")

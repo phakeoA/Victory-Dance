@@ -9,7 +9,9 @@ into the next era-retrain. This script classifies every recorded replay and (wit
 instead). The training pipeline is DOUBLY protected: ``bulk_parse_replays`` runs the same
 ``classify_log`` gate itself and skips junk (+ removes its stale exports) even if this script was
 never run, and ``online.bot`` auto-runs this filter (delete mode) at every session exit —
-so the folder stays clean with zero manual steps.
+so the folder stays clean with zero manual steps. 2026-10-06 (USER): the exit run checks ONLY that
+session's own replays (``--session <id>`` = files named ``<id>_*.html``; the full folder took ~10 min
+per bot) and MERGES them into the manifest; the full-folder sweep is this script run by hand.
 
 Classification (per replay's embedded battle log):
   * ``no_result``      — no ``|win|``/``|tie|`` line at all (aborted recording / dead room)
@@ -31,6 +33,7 @@ Usage
     python -m v_dance.datatools.filter_type_c                 # DRY-RUN report (default input)
     python -m v_dance.datatools.filter_type_c --apply         # DELETE the junk
     python -m v_dance.datatools.filter_type_c --apply --quarantine   # move to _excluded/ instead
+    python -m v_dance.datatools.filter_type_c --apply --session 20261006-135210-28836   # one session only
 
 Rerunnable + auto-run at every online-session exit; still worth a manual dry-run look before an
 era-retrain ingest (the manifest is the audit trail).
@@ -109,11 +112,12 @@ def classify_log(log: str, max_turn: int = 1) -> dict:
             "tie": tie, "ratings": ratings, "players": players}
 
 
-def scan(input_dir: Path, max_turn: int = 1) -> dict:
-    """Classify every replay .html directly in ``input_dir`` (``_excluded/`` is never rescanned).
+def scan(input_dir: Path, max_turn: int = 1, pattern: str = "*.html") -> dict:
+    """Classify every replay .html directly in ``input_dir`` (``_excluded/`` is never rescanned) — or only
+    the ones matching ``pattern`` (2026-10-06: one session = ``<session_id>_*.html``).
     Returns filename → classification dict (+ ``battle_tag``)."""
     out: dict = {}
-    for f in sorted(input_dir.glob("*.html")):
+    for f in sorted(input_dir.glob(pattern)):
         try:
             html = f.read_text(encoding="utf-8", errors="replace")
             log = extract_log_from_html(html)
@@ -128,10 +132,13 @@ def scan(input_dir: Path, max_turn: int = 1) -> dict:
     return out
 
 
-def run(input_dir: Path, max_turn: int = 1, apply: bool = False, quarantine: bool = False) -> dict:
+def run(input_dir: Path, max_turn: int = 1, apply: bool = False, quarantine: bool = False,
+        pattern: str = "*.html") -> dict:
     """Scan + report; with ``apply`` DELETE the junk (USER 2026-07-10 — deletion, not quarantine;
-    pass ``quarantine=True`` to move into ``_excluded/`` instead). Returns the manifest dict."""
-    results = scan(input_dir, max_turn=max_turn)
+    pass ``quarantine=True`` to move into ``_excluded/`` instead). Returns the manifest dict.
+    2026-10-06: ``pattern`` limits the run to matching files (the bot's exit run: its own session) and the
+    manifest on disk is then MERGED (the other files' entries kept), not rewritten."""
+    results = scan(input_dir, max_turn=max_turn, pattern=pattern)
     junk = {n: i for n, i in results.items() if i["status"] != "ok"}
     kept = {n: i for n, i in results.items() if i["status"] == "ok"}
 
@@ -151,14 +158,21 @@ def run(input_dir: Path, max_turn: int = 1, apply: bool = False, quarantine: boo
                        "removed": bool(apply and name in junk),
                        "action": (action if (apply and name in junk) else None)}
                 for name, info in results.items()}
+    on_disk = manifest
+    if pattern != "*.html":                       # a subset: keep every other file's audit entry
+        try:
+            on_disk = {**json.loads((input_dir / _MANIFEST_NAME).read_text(encoding="utf-8")), **manifest}
+        except (OSError, ValueError):
+            on_disk = manifest
     (input_dir / _MANIFEST_NAME).write_text(
-        json.dumps(manifest, indent=1, sort_keys=True), encoding="utf-8")
+        json.dumps(on_disk, indent=1, sort_keys=True), encoding="utf-8")
 
     # ── report ────────────────────────────────────────────────────────────────
     by_status: dict = {}
     for i in results.values():
         by_status[i["status"]] = by_status.get(i["status"], 0) + 1
-    print(f"[filter_type_c] {input_dir} — {len(results)} replays scanned "
+    print(f"[filter_type_c] {input_dir}" + (f" ({pattern})" if pattern != "*.html" else "")
+          + f" — {len(results)} replays scanned "
           f"(max-turn threshold {max_turn}):")
     for st in sorted(by_status):
         print(f"    {st:>16}: {by_status[st]}")
@@ -193,11 +207,14 @@ def main() -> None:
                     help="actually DELETE the junk (default: dry-run report).")
     ap.add_argument("--quarantine", action="store_true",
                     help="with --apply: move junk to _excluded/ instead of deleting.")
+    ap.add_argument("--session", default=None,
+                    help="only this online session's replays (<session_id>_*.html; the bot's exit run).")
     args = ap.parse_args()
     input_dir = Path(args.input)
     if not input_dir.is_dir():
         raise SystemExit(f"[filter_type_c] not a directory: {input_dir}")
-    run(input_dir, max_turn=args.max_turn, apply=args.apply, quarantine=args.quarantine)
+    run(input_dir, max_turn=args.max_turn, apply=args.apply, quarantine=args.quarantine,
+        pattern=(f"{args.session}_*.html" if args.session else "*.html"))
 
 
 if __name__ == "__main__":

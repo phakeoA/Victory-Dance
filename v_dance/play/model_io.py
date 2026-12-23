@@ -186,6 +186,35 @@ def merge_dedup_records(first: dict, second: dict) -> dict:
     return out
 
 
+# ── 2026-10-05 B5a (general-strength plan): the damage numbers a battle checkpoint was trained on ─────────
+DAMAGE_CALC_MARKER = "damage_calc.json"
+
+
+def checkpoint_damage_calc(path, cfg: Optional[dict] = None) -> bool:
+    """Whether a battle checkpoint was trained on the official damage calculator's numbers: its config's
+    ``damage_calc`` stamp (every ActorCritic save writes one), else a ``damage_calc.json`` marker in its folder (B3's
+    retrained clones), else False — every older checkpoint learned the hand-written numbers. A marker that cannot be
+    read RAISES: a guess would hand the net numbers it never saw."""
+    if cfg and cfg.get("damage_calc") is not None:
+        return bool(cfg["damage_calc"])
+    if path is None:
+        return False
+    marker = Path(str(path)).parent / DAMAGE_CALC_MARKER
+    if not marker.is_file():
+        return False
+    try:
+        import json
+        return bool(json.loads(marker.read_text(encoding="utf-8")).get("damage_calc", False))
+    except Exception as exc:
+        raise ValueError(f"unreadable damage-calculator marker {marker} ({exc}) — fix or remove it") from exc
+
+
+def model_uses_calc(model) -> bool:
+    """The damage numbers a LOADED net plays with: ``load_bc_policy`` stamps ``_damage_calc``; anything without the
+    stamp (a legacy pickled module, a test fake) plays with the hand-written numbers."""
+    return getattr(model, "_damage_calc", False) is True
+
+
 def load_bc_policy(path, device: str = "cpu", _ckpt=None):
     """Rebuild the AttnBCPolicy from a dict checkpoint and load its weights.
 
@@ -303,6 +332,9 @@ def load_bc_policy(path, device: str = "cpu", _ckpt=None):
             print(f"[battle] 2b pair decode "
                   f"{'ACTIVE (sequential, confidence-first)' if enabled else 'DISABLED by VD_PAIR_DECODE'}"
                   f" — pair_cond checkpoint")
+    # 2026-10-05 B5a: the damage numbers this net was trained on — every decision it drives is encoded with the same
+    # ones (VGCPlayerBase._sync_damage_calc), so frozen nets keep the hand-written numbers and new ones the calculator's
+    model._damage_calc = checkpoint_damage_calc(path, cfg)
     model.to(device).eval()
     return model, tuple(cfg.get("heads", ("our_a", "our_b")))
 

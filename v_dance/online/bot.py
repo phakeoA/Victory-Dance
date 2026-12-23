@@ -113,6 +113,7 @@ import argparse                                    # noqa: E402
 import asyncio                                     # noqa: E402
 import json                                        # noqa: E402
 import logging                                     # noqa: E402
+import re                                          # noqa: E402
 import sys                                         # noqa: E402
 import time                                        # noqa: E402
 from collections import deque                    # noqa: E402
@@ -331,10 +332,11 @@ async def _site_sync_loop(username: str, fmt: str, ctrl_ref: dict, log, period_s
         await asyncio.sleep(period_s)
 
 
-async def _login(page, username: str, password: str) -> bool:
+async def _login(page, username: str, password: str, manual: bool = True) -> bool:
     """Log the tab into the registered account. Scripted via the client's own rename flow (the
     challstr/assertion dance is the client's job); on any failure fall back to MANUAL login —
-    print instructions and wait until the tab is named as ``username``. Never raises on UI drift."""
+    print instructions and wait until the tab is named as ``username``. Never raises on UI drift.
+    2026-10-06: ``manual=False`` = the scripted attempt only (``_connect_and_login`` retries first)."""
     named_js = ("(u) => window.app && app.user && app.user.get('named') && "
                 "app.user.get('name').toLowerCase().replace(/[^a-z0-9]/g,'') === u")
     uid = "".join(c for c in username.lower() if c.isalnum())
@@ -347,6 +349,9 @@ async def _login(page, username: str, password: str) -> bool:
         print(f"[online] logged in as {username}")
         return True
     except Exception as exc:
+        if not manual:
+            print(f"[online] scripted login failed ({type(exc).__name__})")
+            return False
         print(f"[online] scripted login failed ({type(exc).__name__}) — log in MANUALLY in the "
               f"browser window (Choose name → {username} → password). Waiting …")
         try:
@@ -406,6 +411,100 @@ _WS_CLOSE_TRACE_JS = """(() => {
 })();"""
 
 
+def stop_when_browser_closes(browser, stop, log) -> None:
+    """2026-10-05 (the 09-29 zombie: the USER closed the bot's window, the bot kept retrying every 20 s and held the
+    panel port, so every relaunch exited at once): the browser's ``disconnected`` event — the window closed, or
+    Chromium died — sets the bot's ``stop`` event, so the consumer ends within ~1 s and the session closes normally
+    (bandit state saved, panel stopped, the port freed). A tab crash ("Aw, Snap!") is NOT this: the browser stays
+    connected and the watchdog navigates the tab back."""
+    def _gone(*_a) -> None:
+        if not stop.is_set():
+            log("[online] the bot's browser closed — stopping the bot")
+            stop.set()
+    browser.on("disconnected", _gone)
+
+
+# ── 2026-10-06 network guards (USER: "make sure these things never happen again") ──────────────────────────────────
+# A page load pulls in ~190 ad and tracker connections, enough DNS lookups to hit a resolver's rate limit and take the
+# bot offline (ERR_NAME_NOT_RESOLVED). Only Showdown's own hosts load now.
+_FIRST_PARTY = ("pokemonshowdown.com", "psim.us")
+
+
+def third_party_pattern(client_url: str):
+    """A URL regex matching every http(s) request to a host that is NOT Showdown's own: pokemonshowdown.com and
+    psim.us (and their subdomains), the client's own host, and localhost. ``x.pokemonshowdown.com.evil.com`` and
+    ``evilpokemonshowdown.com`` are third-party."""
+    ch = (urlsplit(client_url or "").hostname or "").lower()
+    names = [rf"(?:[^/:@?#]*\.)?{re.escape(h)}" for h in _FIRST_PARTY]
+    if ch and not any(ch == h or ch.endswith("." + h) for h in _FIRST_PARTY):
+        names.append(re.escape(ch))
+    names += [r"localhost", r"127\.0\.0\.1", r"\[::1\]"]
+    return re.compile(rf"^https?://(?!(?:{'|'.join(names)})(?::\d+)?(?:[/?#]|$))", re.IGNORECASE)
+
+
+async def block_third_party(ctx, client_url: str, log=print) -> dict:
+    """Abort every third-party request of the bot's browser context before any lookup or connection is made (the
+    page's ads / trackers; WebSockets are not routed — the client's own socket is untouched). Returns the live
+    counts {"n", "hosts"} for the session-end line. ``VD_BLOCK_ADS=0`` turns it off (the caller checks)."""
+    blocked = {"n": 0, "hosts": {}}
+
+    async def _abort(route):
+        host = urlsplit(route.request.url).hostname or "?"
+        blocked["n"] += 1
+        blocked["hosts"][host] = blocked["hosts"].get(host, 0) + 1
+        try:
+            await route.abort()
+        except Exception:
+            pass
+
+    await ctx.route(third_party_pattern(client_url), _abort)
+    log("[online] ad / tracker blocking ON — only Showdown's own hosts load (VD_BLOCK_ADS=0 turns it off)")
+    return blocked
+
+
+async def _open_client(page, url: str, *, stop=None, tries: int = 5, sleep=asyncio.sleep, log=print) -> None:
+    """Load the client and wait for its socket — RETRYING a transient network fault (10-06 22:43: the first load
+    died on ERR_NAME_NOT_RESOLVED three launches in a row) after 5 / 10 / 20 / 30 s instead of crashing. Stops at
+    once when the browser is gone (the USER closed the window)."""
+    delays = (5, 10, 20, 30)
+    for i in range(1, tries + 1):
+        if (stop is not None and stop.is_set()) or page.is_closed():
+            raise SystemExit("[online] the bot's browser closed before Showdown opened — stopping")
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_function(_LINK_OPEN_JS, timeout=30000)
+            if i > 1:
+                log(f"[online] connected to Showdown on attempt {i}/{tries}")
+            return
+        except Exception as exc:
+            if i == tries or page.is_closed() or (stop is not None and stop.is_set()):
+                raise
+            d = delays[min(i - 1, len(delays) - 1)]
+            log(f"[online] could not connect to Showdown (attempt {i}/{tries}: "
+                f"{str(exc).splitlines()[0][:140]}) — retrying in {d} s")
+            await sleep(d)
+
+
+async def _connect_and_login(page, url: str, username: str, password: str, *, stop=None, tries: int = 3,
+                             sleep=asyncio.sleep, log=print) -> bool:
+    """Open the client (``_open_client``) and log in. A connection that drops BEFORE the login finishes (10-06
+    22:51: the socket errored right after opening and the bot sat waiting for a manual login) is re-opened and the
+    scripted login retried, ``tries`` times; only a login that fails on a LIVE connection falls back to the manual
+    wait (``_login``)."""
+    for attempt in range(1, tries + 1):
+        await _open_client(page, url, stop=stop, sleep=sleep, log=log)
+        if await _login(page, username, password, manual=False):
+            return True
+        try:
+            live = bool(await page.evaluate(_LINK_OPEN_JS))
+        except Exception:
+            live = False
+        if live or attempt == tries:
+            break
+        log(f"[online] the connection dropped before the login finished (attempt {attempt}/{tries}) — reconnecting")
+    return await _login(page, username, password)
+
+
 class LinkWatch:
     """Dead-socket detector + auto-reconnect for the online tab (2026-09-01).
 
@@ -431,8 +530,18 @@ class LinkWatch:
     def __init__(self, *, page, host, username: str, password: str, loop, log,
                  probe_s: float = 15.0, dead_s: float = 25.0, cooldown_s: float = 20.0,
                  reconnect: bool = True, prefs: dict | None = None, ctrl_ref: dict | None = None,
-                 now=None, client_url: str | None = None):
+                 now=None, client_url: str | None = None, on_gone=None, avatar=None):
         self.page, self.host = page, host
+        # 2026-10-06 (USER: the avatars switched after the one reconnect): a NEW server connection gets the
+        # server's default avatar and the reconnect never re-sent ours → ``avatar`` (a string or a zero-arg
+        # callable: the CURRENT pick, a mid-session browser change included) is re-sent after every logged-in
+        # reconnect, as the startup sends it after the first login.
+        self.avatar = avatar
+        # 2026-10-05 (09-29 incident: the USER closed the bot's browser, a reload raised TargetClosedError and the
+        # watchdog retried every 20 s FOREVER — a zombie holding the panel port): a browser that is GONE is not a
+        # link drop. ``on_gone`` (the bot: set its stop event) is called once; nothing reconnects after it.
+        self.on_gone = on_gone
+        self.gone = False
         self.username, self.password = username, password
         self._uid = "".join(c for c in username.lower() if c.isalnum())
         self.log = log
@@ -642,8 +751,37 @@ class LinkWatch:
                 touch(tag)
 
     # ── the tick (its own task via ``start``; the consumer's idle branch calls it too) ──
+    def _tab_closed(self) -> bool:
+        try:
+            return bool(self.page.is_closed())
+        except Exception:                       # a fake page without is_closed / a page call on a dead driver
+            return False
+
+    @staticmethod
+    def _is_target_closed(exc) -> bool:
+        """Playwright's error for a page, context or browser that no longer exists (``TargetClosedError``; matched by
+        name and message so this module never imports Playwright)."""
+        return (type(exc).__name__ == "TargetClosedError"
+                or "has been closed" in str(exc) or "Browser closed" in str(exc))
+
+    def declare_gone(self, reason: str) -> None:
+        """The browser / tab is gone (the USER closed the window, or Chromium died): stop for good — no reconnect, no
+        probe — and tell the bot once (``on_gone``)."""
+        if self.gone:
+            return
+        self.gone = True
+        self.log(f"[online] the bot's BROWSER IS GONE ({reason}) — not reconnecting; stopping the bot")
+        if self.on_gone is not None:
+            try:
+                self.on_gone()
+            except Exception as exc:
+                self.log(f"[online] stopping after the browser closed failed: {exc!r}")
+
     async def tick(self) -> None:
-        if self._busy:
+        if self._busy or self.gone:
+            return
+        if self._tab_closed():
+            self.declare_gone("the tab is closed")
             return
         now = self._now()
         if self.closed_at is not None:
@@ -679,8 +817,8 @@ class LinkWatch:
     async def run(self, interval_s: float = 2.0, stop=None, sleep=asyncio.sleep) -> None:
         """2026-09-06: the standalone watchdog loop. Before this the tick ran ONLY from the consumer's idle branch,
         so a consumer parked inside a hung page call (the "Aw, Snap!" case) also silenced the watchdog. A tick's
-        exception is logged, never fatal."""
-        while stop is None or not stop.is_set():
+        exception is logged, never fatal. Ends once the browser is gone."""
+        while (stop is None or not stop.is_set()) and not self.gone:
             await sleep(interval_s)
             try:
                 await self.tick()
@@ -717,7 +855,21 @@ class LinkWatch:
             self.log(f"[online] re-login FAILED ({type(exc).__name__}) — log in MANUALLY in the bot window")
             return False
 
+    async def _resend_avatar(self) -> None:
+        """2026-10-06: put our avatar back on the new connection (non-fatal; nothing when none is configured)."""
+        try:
+            av = self.avatar() if callable(self.avatar) else self.avatar
+            av = (av or "").strip()
+            if not av:
+                return
+            await self._eval("(a) => app.socket.send('|/avatar ' + a)", av)
+            self.log(f"[online] avatar re-sent after the reconnect: {av}")
+        except Exception as exc:
+            self.log(f"[online] avatar re-send failed (non-fatal): {exc!r}")
+
     async def _reconnect(self, reason: str) -> None:
+        if self.gone:
+            return
         now = self._now()
         if not self.reconnect_enabled:
             if now - self._last_off_warn >= 30.0:
@@ -749,6 +901,8 @@ class LinkWatch:
             self.probe_sent_at = None
             self.crashed = False
             named = await self._ensure_named()
+            if named:
+                await self._resend_avatar()
             if self.prefs:
                 try:
                     await self.page.evaluate(_CLIENT_PREFS_JS, self.prefs)
@@ -767,8 +921,11 @@ class LinkWatch:
             self.log(f"[online] LINK RECONNECTED in {self._now() - t0:.1f}s"
                      f"{'' if named else ' (NOT logged in!)'}; rejoining {len(live)} battle(s)")
         except Exception as exc:
-            self.log(f"[online] reconnect FAILED ({exc!r}) — retrying after {self.cooldown_s:.0f}s")
-            self.closed_at = self._now()        # stay 'down' → the next tick retries after the cooldown
+            if self._is_target_closed(exc) or self._tab_closed():
+                self.declare_gone(f"{type(exc).__name__} while reconnecting")   # nothing left to reload
+            else:
+                self.log(f"[online] reconnect FAILED ({exc!r}) — retrying after {self.cooldown_s:.0f}s")
+                self.closed_at = self._now()    # stay 'down' → the next tick retries after the cooldown
         finally:
             self._busy = False
             self.last_reconnect_at = self._now()
@@ -1157,9 +1314,14 @@ async def run(args, username: str, password: str, ckpt: Path, tp_ckpt: Path,
         browser = await pw.chromium.launch(headless=False, args=[
             "--window-size=1280,900", "--disable-background-timer-throttling",
             "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"])
+        stop_when_browser_closes(browser, stop, print)   # 2026-10-05: closing the window ENDS the bot (09-29 zombie)
+        link = None
+        _blocked = None                                  # 2026-10-06: the ad / tracker blocking counts
         try:
             frame_q: asyncio.Queue = asyncio.Queue()
             ctx = await browser.new_context(no_viewport=True)
+            if os.environ.get("VD_BLOCK_ADS", "1").strip() != "0":   # 2026-10-06: see block_third_party
+                _blocked = await block_third_party(ctx, args.client_url)
             await ctx.add_init_script(_WS_CLOSE_TRACE_JS)   # every load, before the client's scripts (close reasons)
             page = await ctx.new_page()
             # 2026-09-01 link watchdog (USER: mid-battle disconnects) — see LinkWatch.
@@ -1175,7 +1337,9 @@ async def run(args, username: str, password: str, ckpt: Path, tp_ckpt: Path,
                              probe_s=float(os.environ.get("VD_LINK_PROBE_S") or 15.0),
                              dead_s=float(os.environ.get("VD_LINK_DEAD_S") or 25.0),
                              reconnect=(os.environ.get("VD_LINK_RECONNECT", "1").strip() != "0"),
-                             prefs=_prefs, ctrl_ref=ctrl_ref, client_url=args.client_url)
+                             prefs=_prefs, ctrl_ref=ctrl_ref, client_url=args.client_url,
+                             on_gone=stop.set,
+                             avatar=lambda: (_ENV.get(_AVATAR_KEY) or account.avatar or ""))
 
             def _on_frame(p) -> None:              # incoming: SockJS unwrap → consumer feed
                 link.on_raw_frame(p)               # RAW clock first: SockJS heartbeats count here
@@ -1190,10 +1354,8 @@ async def run(args, username: str, password: str, ckpt: Path, tp_ckpt: Path,
 
             page.on("websocket", _on_ws)
             page.on("crash", link.on_page_crash)   # 2026-09-06: the "Aw, Snap!" tab → navigate back (LinkWatch)
-            await page.goto(args.client_url, wait_until="domcontentloaded")
-            await page.wait_for_function(
-                "() => window.app && app.socket && app.socket.readyState === 1", timeout=30000)
-            if not await _login(page, username, password):
+            # 2026-10-06: the first load / socket / login RETRY a transient network fault (see _open_client)
+            if not await _connect_and_login(page, args.client_url, username, password, stop=stop):
                 raise SystemExit("[online] login did not complete — aborting.")
             if account.avatar:                     # PS_AVATAR (account 1) / PS_AVATAR_<N>
                 await page.evaluate("(a) => app.socket.send('|/avatar ' + a)", account.avatar)
@@ -1299,12 +1461,14 @@ async def run(args, username: str, password: str, ckpt: Path, tp_ckpt: Path,
             sys.stdout.flush()
             if args.dry_run:
                 print("[online] DRY RUN — no battles will be played; Ctrl-C (or close the window) to exit.")
-                while not page.is_closed():        # window closed = auto-Ctrl-C, same as the consumer
+                while not page.is_closed() and not stop.is_set():   # window closed = auto-Ctrl-C, as the consumer
                     await asyncio.sleep(1.0)
                 print("[online] browser window closed — exiting dry run.")
                 return tally
             await _ai_consumer(page, host, frame_q, ai_pool, tally, stop, args.ai_team)
         finally:
+            if link is not None:                   # 2026-10-05: its own task must not outlive the session
+                link.stop()
             _pvhb.LINK_TICK = None                 # disarm the watchdog hooks (process-global)
             _pvhb.ROOM_GONE_HOOK = None
             _pvhb.REJOINING.clear()
@@ -1313,6 +1477,11 @@ async def run(args, username: str, password: str, ckpt: Path, tp_ckpt: Path,
                 bandit.save()
             if ctrl_ref.get("c") is not None:      # stop the panel's HTTP thread (best-effort)
                 ctrl_ref["c"].stop()
+            stop.set()                             # 2026-10-06: OUR close is not "the USER closed the window"
+            if _blocked:
+                _top = sorted(_blocked["hosts"].items(), key=lambda kv: -kv[1])[:5]
+                print(f"[online] ad / tracker blocking: {_blocked['n']} third-party request(s) blocked this "
+                      f"session" + (" — top: " + ", ".join(f"{h} x{n}" for h, n in _top) if _top else ""))
             try:
                 await browser.close()
             except Exception:
@@ -1324,11 +1493,14 @@ async def run(args, username: str, password: str, ckpt: Path, tp_ckpt: Path,
             # 2026-07-10 (USER): keep Type_C training-clean automatically — DELETE any junk
             # replays this session recorded (turn-1 forfeit/timeout/disconnect: nothing to learn,
             # and the elo they granted is already captured in the bench rows regardless).
+            # 2026-10-06 (USER): ONLY this session's replays (<session_id>_*.html) — the whole folder
+            # (~19k files) kept both bots alive ~10 min after the session; the full sweep is manual
+            # (python -m v_dance.datatools.filter_type_c --apply).
             try:
                 _tc = _REPO / "data" / "vods" / "Type_C"
                 if _tc.is_dir():
                     from v_dance.datatools.filter_type_c import run as _filter_type_c
-                    _filter_type_c(_tc, apply=True)
+                    _filter_type_c(_tc, apply=True, pattern=f"{session_id}_*.html")
             except Exception as exc:
                 print(f"[online] Type_C junk filter failed (non-fatal): {exc!r}")
     return tally

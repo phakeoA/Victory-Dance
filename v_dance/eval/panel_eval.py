@@ -84,11 +84,14 @@ def filter_pool(teams, own_team, has=None, lacks=None, species_of=None):
 
 
 def main(argv=None) -> int:
-    from v_dance.selfplay.generation import parse_panel
+    from v_dance.selfplay.generation import parse_panel, parse_pinned_panel
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--candidates", nargs="+", required=True, metavar="NAME=CKPT")
-    ap.add_argument("--opponent", required=True, metavar="NAME=CKPT")
-    ap.add_argument("--battles", type=int, default=400, help="games per candidate per mode")
+    ap.add_argument("--opponent", nargs="+", required=True, metavar="NAME=CKPT[@TEAM]",
+                    help="one or more opponents (2026-10-05 B5b: a whole panel — e.g. the held-out d39@TEAM g18@TEAM "
+                         "xh); @TEAM pins that opponent to the team it was trained on; each plays with its own picker "
+                         "and damage numbers; the pooled line = the candidate vs the panel")
+    ap.add_argument("--battles", type=int, default=400, help="games per candidate per mode PER OPPONENT")
     ap.add_argument("--modes", nargs="+", default=["random"], choices=["random", "own"])
     ap.add_argument("--own-team", default=None, help="the candidate's team in mode 'own' (the ladder team)")
     ap.add_argument("--procs", type=int, default=4)
@@ -109,7 +112,8 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if "own" in a.modes and not a.own_team:
         ap.error("--modes own needs --own-team")
-    cands, opp = parse_panel(a.candidates), parse_panel([a.opponent])
+    cands = parse_panel(a.candidates)
+    opp, opp_pins = parse_pinned_panel(a.opponent, flag="--opponent")
     import os
     try:                                              # 2026-10-03 USER RULE: a pair plays as a pair
         a.candidate_tp, _note = resolve_candidate_tp(cands, a.candidate_tp)
@@ -134,8 +138,8 @@ def main(argv=None) -> int:
               f"(own team kept)")
         if len(teams) < 2:
             ap.error("the opponent filter left no opponent team")
-    (oname, _), = opp.items()
-    print(f"[panel_eval] {len(cands)} candidate(s) x {a.modes} x {a.battles} games vs {oname}; {len(teams)} "
+    oname = " + ".join(n + (f"@{opp_pins[n]}" if n in opp_pins else "") for n in opp)
+    print(f"[panel_eval] {len(cands)} candidate(s) x {a.modes} x {a.battles} games vs EACH of {oname}; {len(teams)} "
           f"{default_format()} teams; {a.procs} procs x {a.async_per_proc} async, {a.servers} server(s); seed {a.seed}")
     print(f"[panel_eval] candidate team picker: {a.candidate_tp or 'default (' + str(DEFAULT_TP_CHECKPOINT.name) + ')'}")
     pool = MP.CollectionPool(a.procs)
@@ -151,20 +155,32 @@ def main(argv=None) -> int:
                     submit_fn=pool.submit, n_procs=a.procs, async_per_proc=a.async_per_proc,
                     generation=900 + 10 * a.modes.index(mode) + i, ports=ports, matchup_seed=a.seed,
                     panel=opp, panel_battles=a.battles, panel_team_pool=teams,
-                    panel_own_team=(a.own_team if mode == "own" else None))
-                w, f = res.get(ME.PANEL_PREFIX + oname, (0, 0))
-                lo, hi = wilson(w, f)
+                    panel_own_team=(a.own_team if mode == "own" else None), panel_pins=opp_pins or None)
                 dt = time.perf_counter() - t0
-                rows.append({"mode": mode, "candidate": name, "ckpt": ck, "wins": w, "games": f,
-                             "rate": (w / f) if f else None, "ci95": [lo, hi], "secs": round(dt, 1)})
-                print(f"  [{mode:6s}] {name:10s} vs {oname}: {w:4d}/{f:<4d} = {w / max(1, f) * 100:5.1f}%  "
-                      f"95% CI [{lo * 100:4.1f}, {hi * 100:4.1f}]  ({f / dt * 60 if dt else 0:.0f} games/min)", flush=True)
+                tw = tf = 0
+                for on in opp:
+                    w, f = res.get(ME.PANEL_PREFIX + on, (0, 0))
+                    tw, tf = tw + w, tf + f
+                    lo, hi = wilson(w, f)
+                    rows.append({"mode": mode, "candidate": name, "ckpt": ck, "opponent": on, "wins": w, "games": f,
+                                 "rate": (w / f) if f else None, "ci95": [lo, hi], "secs": round(dt, 1)})
+                    print(f"  [{mode:6s}] {name:10s} vs {on:10s}: {w:4d}/{f:<4d} = {w / max(1, f) * 100:5.1f}%  "
+                          f"95% CI [{lo * 100:4.1f}, {hi * 100:4.1f}]", flush=True)
+                if len(opp) > 1:                           # 2026-10-05 B5b: the candidate vs the whole panel
+                    lo, hi = wilson(tw, tf)
+                    rows.append({"mode": mode, "candidate": name, "ckpt": ck, "opponent": "(pooled)", "wins": tw,
+                                 "games": tf, "rate": (tw / tf) if tf else None, "ci95": [lo, hi],
+                                 "secs": round(dt, 1)})
+                    print(f"  [{mode:6s}] {name:10s} POOLED      : {tw:4d}/{tf:<4d} = {tw / max(1, tf) * 100:5.1f}%  "
+                          f"95% CI [{lo * 100:4.1f}, {hi * 100:4.1f}]  ({tf / dt * 60 if dt else 0:.0f} games/min)",
+                          flush=True)
     finally:
         pool.close()
         servers.stop_all()
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"opponent": opp, "seed": a.seed, "rows": rows}, indent=2), encoding="utf-8")
+    out.write_text(json.dumps({"opponent": opp, "pins": opp_pins, "seed": a.seed, "rows": rows}, indent=2),
+                   encoding="utf-8")
     print(f"[panel_eval] -> {out}")
     return 0
 

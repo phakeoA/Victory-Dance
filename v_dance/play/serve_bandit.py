@@ -189,6 +189,11 @@ def load_bundle(arm: Arm, cache: dict, *, default_battle, default_tp, device: st
     bkey = ("battle", str(bpath))
     if bkey not in cache:
         cache[bkey] = loader("battle", bpath)
+        # 2026-10-05 B5a: launch echo — the arm's net plays with the damage numbers it was trained on (the model's
+        # stamp drives the player's encoder per decision; no arm-level override exists)
+        _calc = getattr(cache[bkey][0], "_damage_calc", False) is True
+        print(f"[bandit] arm {arm.name!r}: {bpath.parent.name}/{bpath.name} — damage numbers: "
+              f"{'the official CALCULATOR' if _calc else 'hand-written'}")
     model, heads = cache[bkey]
     if arm.uses_no_tp():                              # 2026-10-03: no picker → the first-4 heuristic
         chooser, vocab, cfg = None, None, None

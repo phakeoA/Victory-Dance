@@ -101,6 +101,22 @@ def test_the_switch_defaults_off_and_reads_the_environment(monkeypatch):
     assert VodStateEncoder().damage_calc is False
 
 
+def test_the_training_cache_key_separates_calculator_encodings(monkeypatch, tmp_path):
+    # B3 trap: the band channels change VALUES in the same dims, so an OFF cache read by an ON run (or the reverse)
+    # would silently train on the wrong numbers — the switch + the pinned calculator version must be in the key,
+    # and the OFF text must stay byte-identical (no existing cache invalidated)
+    from v_dance.training.encoded_cache import fingerprint_key_text, folder_fingerprint
+    (tmp_path / "a.jsonl").write_text("{}\n", encoding="utf-8")
+    monkeypatch.delenv("VD_ENCODER_DAMAGE_CALC", raising=False)
+    off_text, off_fp = fingerprint_key_text(), folder_fingerprint(str(tmp_path))
+    assert off_text.endswith("terrain_v19d=False")
+    monkeypatch.setenv("VD_ENCODER_DAMAGE_CALC", "1")
+    on_text, on_fp = fingerprint_key_text(), folder_fingerprint(str(tmp_path))
+    assert on_text == off_text + f";damage_calc={DC.pinned_version()}"
+    assert on_fp != off_fp
+    assert DC.pinned_version() == "0.12.0"
+
+
 def test_mega_forme_id_live_names_the_forme_poke_env_hides():
     pytest.importorskip("poke_env")
     from v_dance.encoders.live_state_encoder import mega_forme_id_live

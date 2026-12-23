@@ -944,6 +944,17 @@ class VGCPlayerBase(Player):
         # to the trajectory (sec 14 outcome-driven TP); popped in _battle_finished_callback.
         self._tp_decision: dict = {}
 
+    def _sync_damage_calc(self) -> None:
+        """2026-10-05 B5a (general-strength plan): encode this decision with the damage numbers the model DRIVING it
+        was trained on — ``model_io.load_bc_policy`` stamps ``_damage_calc`` on every net (the self-play learner's
+        follows the run's ``--damage-calc``). Called right before each encode: under the serve bandit's per-battle
+        arm swap (``serve_bandit.arm_scope``) the model, and so the numbers, change per battle. No model (the
+        scripted players) or no stamp → the hand-written numbers. getattr: test stubs skip ``__init__``."""
+        enc = getattr(self, "_encoder", None)
+        setter = getattr(enc, "set_damage_calc", None)
+        if setter is not None:
+            setter(getattr(getattr(self, "_model", None), "_damage_calc", False) is True)
+
     # ── Subclass contract ─────────────────────────────────────────────────────
 
     @abstractmethod
@@ -1049,6 +1060,7 @@ class VGCPlayerBase(Player):
         if any(battle.force_switch):
             return self._handle_force_switch(battle)
 
+        self._sync_damage_calc()                    # B5a: the driving model's damage numbers
         state_vec = self._encoder.encode(battle)
         action_s0, action_s1, source = self._select_actions(battle, state_vec)
 

@@ -96,14 +96,27 @@ _PERSP_DT = "<U4"
 _DTYPE_DT = "<U16"
 
 
+def fingerprint_key_text() -> str:
+    """The encoder-semantics part of the cache key. 'terrain_v19d=False' stays a LITERAL: the v19d switch was removed
+    2026-10-04 (its values were never used), and keeping the old key text keeps every existing cache's fingerprint.
+    B2 (general-strength plan): with the encoders on the official damage calculator (VD_ENCODER_DAMAGE_CALC — the
+    switch the cache build's StateEncoder() reads) the band channels hold DIFFERENT VALUES in the same dims, so the
+    switch + the pinned calculator version join the key — an ON cache is never read by an OFF run or vice versa,
+    and the OFF text is unchanged (no existing cache is invalidated)."""
+    from v_dance.encoders.mega_preview import TABLE_FINGERPRINT   # v20: the frozen stone shares the rows read
+    from v_dance.encoders import calc_bridge as _CB
+    from v_dance.encoders.damage_calc import pinned_version
+    text = (f"schema={_CACHE_SCHEMA};layout={get_state_layout_version()};"
+            f"dim={get_state_dim()};mega_stones={TABLE_FINGERPRINT};terrain_v19d=False")
+    if _CB.enabled_by_default():
+        text += f";damage_calc={pinned_version() or 'unpinned'}"
+    return text
+
+
 def folder_fingerprint(folder: str) -> str:
     """Content fingerprint of a corpus folder for cache keying."""
-    from v_dance.encoders.mega_preview import TABLE_FINGERPRINT   # v20: the frozen stone shares the rows read
     h = hashlib.sha1()
-    # 'terrain_v19d=False' stays a LITERAL: the v19d switch was removed 2026-10-04 (its values were never used), and
-    # keeping the old key text keeps every existing cache's fingerprint — no re-encode.
-    h.update(f"schema={_CACHE_SCHEMA};layout={get_state_layout_version()};"
-             f"dim={get_state_dim()};mega_stones={TABLE_FINGERPRINT};terrain_v19d=False".encode())
+    h.update(fingerprint_key_text().encode())
     base = Path(folder)
     for f in iter_jsonl_files(str(folder)):
         st = os.stat(f)

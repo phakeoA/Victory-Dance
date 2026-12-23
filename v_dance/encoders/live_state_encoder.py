@@ -383,6 +383,13 @@ class LiveStateEncoder:
             # Gen-9 pokedex for the mega-forme detector (see _is_mega_forme).
             self._pokedex = GenData.from_gen(9).pokedex if GenData else {}
 
+    def set_damage_calc(self, on: bool) -> None:
+        """B5a: the damage-band source for the next encodes — the player sets it per decision to what the model
+        driving that decision was trained on. The spliced offline encoder follows."""
+        on = bool(on)
+        self.damage_calc = on
+        self._vod_enc.damage_calc = on
+
     # ── Own-side resolution from a live battle ──────────────────────────────────
     def resolve_own_role_from_battle(self, battle: "DoubleBattle") -> Optional[str]:
         """Resolve which role is the bot's own side for a live poke-env battle,

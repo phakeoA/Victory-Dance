@@ -371,6 +371,9 @@ class GenerationRecord:
     reason: Optional[str] = None             # the gate reason (beat_champion / plateau_reanchor / hold / ...)
     panel: Optional[dict] = None             # PANEL (2026-10-01): {name: (wins, finished)} vs the fixed checkpoints
     drill: Optional[dict] = None             # DRILL (2026-10-02): the generation's drill scoreboard (drills.gen_scoreboard)
+    # 2026-10-05 (general-strength B5b): {name: (wins, finished)} vs the HELD-OUT panel (the run never trains against
+    # it; the learner on its own team) — the bundle's yardstick and its top-3 pick
+    heldout: Optional[dict] = None
 
     def to_obj(self) -> dict:
         return {"generation": self.generation, "n_trajectories": self.n_trajectories,
@@ -380,6 +383,7 @@ class GenerationRecord:
                 "reason": self.reason,
                 "panel": {k: list(v) for k, v in self.panel.items()} if self.panel else None,
                 "drill": self.drill,
+                "heldout": {k: list(v) for k, v in self.heldout.items()} if self.heldout else None,
                 "update_stats": {k: v for k, v in self.update_stats.items()
                                  if isinstance(v, (int, float))}}
 
@@ -393,6 +397,7 @@ class GenerationRecord:
                    champion_elo=d.get("champion_elo"), hof=d.get("hof"), reason=d.get("reason"),
                    panel={k: tuple(v) for k, v in d["panel"].items()} if d.get("panel") else None,
                    drill=d.get("drill"),
+                   heldout={k: tuple(v) for k, v in d["heldout"].items()} if d.get("heldout") else None,
                    update_stats=d.get("update_stats", {}))
 
 
@@ -544,6 +549,7 @@ def plateau_stop(history, patience: int) -> Optional[str]:
 
 
 PANEL_PREFIX = "panel:"                   # eval result keys "panel:<name>" (mp_eval)
+HELDOUT_PREFIX = "heldout:"               # 2026-10-05 B5b: the held-out panel's keys "heldout:<name>"
 
 
 # ── the PANEL yardstick (2026-10-01) ──────────────────────────────────────────────
@@ -580,6 +586,18 @@ def panel_stop(history, patience: int, z: float = 1.645) -> Optional[str]:
     ever = [r.generation for r in scored if panel_passed(r.panel, z)]
     return (f"{since} generations in a row did not beat the panel "
             + (f"(last one that did: gen {ever[-1]})" if ever else "(none ever did)"))
+
+
+def heldout_top(history, k: int = 3) -> List[Tuple[int, float, int]]:
+    """2026-10-05 B5b: the ``k`` best generations by their POOLED held-out panel win rate — ``[(generation, rate,
+    games)]``, best first (a tie: more games first, then the later generation). The run's top-3 for the re-test."""
+    scored = []
+    for r in getattr(history, "records", None) or []:
+        w, f = panel_pooled(getattr(r, "heldout", None))
+        if f > 0:
+            scored.append((r.generation, w / f, f))
+    scored.sort(key=lambda t: (-t[1], -t[2], -t[0]))
+    return scored[:max(0, int(k))]
 
 
 def best_panel_generation(history) -> Optional[Tuple[int, float, int]]:

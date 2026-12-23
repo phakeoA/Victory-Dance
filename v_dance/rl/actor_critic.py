@@ -190,6 +190,9 @@ class ActorCritic(nn.Module):
         # pair_cond target saved 528-wide our-heads with a config that rebuilt 512 —
         # the verify reload failed). Stamp EVERY head-widening flag from the live policy.
         cfg["pair_cond"] = bool(getattr(p, "pair_cond", False))
+        # 2026-10-05 B5a: the damage numbers this policy plays + learns with (the run's --damage-calc, else what its
+        # start checkpoint was trained on) — so its snapshots, the re-test and serving encode it the same way
+        cfg["damage_calc"] = model_io.model_uses_calc(p)
         ck = {"model_state": self.policy.state_dict(), "config": cfg,
               "critic_state": self.critic.state_dict()}
         if generation is not None:

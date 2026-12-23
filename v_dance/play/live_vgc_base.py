@@ -307,6 +307,7 @@ class SplicingVGCPlayerBase(_RootVGCPlayerBase):
             from v_dance.play.opponent_dossier import apply_dossier
             opp_snapshot = apply_dossier(opp_snapshot, battle)
         opp_snapshot = self._apply_match_belief(opp_snapshot, battle)   # A3: within-game belief (no-op unless on)
+        self._sync_damage_calc()                                        # B5a: the driving model's damage numbers
         state_vec = self._encoder.encode(battle, opp_snapshot=opp_snapshot)
         # gap-#6 reconstructed opponent slot occupancy → lets the codec target
         # opp_a vs opp_b DELIBERATELY when a same-species illusion makes poke-env
@@ -897,6 +898,7 @@ class SplicingVGCPlayerBase(_RootVGCPlayerBase):
                 from v_dance.play.opponent_dossier import apply_dossier
                 opp_snapshot = apply_dossier(opp_snapshot, battle)
             opp_snapshot = self._apply_match_belief(opp_snapshot, battle)   # A3: within-game belief (no-op unless on)
+            self._sync_damage_calc()                                        # B5a: the driving model's damage numbers
             state_vec = self._encoder.encode(battle, opp_snapshot=opp_snapshot)
         except Exception:
             log.debug("forceSwitch encode failed (non-fatal)", exc_info=True)

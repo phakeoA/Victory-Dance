@@ -50,17 +50,19 @@ class EvalSpec:
 # both sides — the yardstick self-play never had: its own gate (own-team mirror vs its previous best +
 # saturated scripted bots) rose all run while the champion stayed at 50 % vs era2. Panel games ride in
 # the SAME parallel batch as the gauntlet (one fan-out across the worker processes).
-from v_dance.selfplay.gate import PANEL_PREFIX   # noqa: E402  ("panel:"; gate.py is pure)
+from v_dance.selfplay.gate import HELDOUT_PREFIX, PANEL_PREFIX   # noqa: E402  ("panel:" / "heldout:"; gate.py is pure)
 
 
 def build_panel_specs(panel: dict, team_pool, battles_per_opponent: int, *, matchup_seed: int = 0,
                       gen: int = 0, uid_start: int = 0, games_per_pairing: int = 4,
-                      own_team=None) -> List[EvalSpec]:
+                      own_team=None, pins: Optional[dict] = None, prefix: str = PANEL_PREFIX) -> List[EvalSpec]:
     """``battles_per_opponent`` games vs EACH ``panel`` checkpoint (``{name: path}``), on random team
     pairings (the same pairings for every opponent, so they are comparable), ``games_per_pairing``
     games per pairing (each chunk builds two players that each load a checkpoint — 4 per pairing
     cuts those loads 4x). ``own_team`` (the ladder shape): the candidate ALWAYS plays that team, the
-    opponent a random pool team (no mirrors)."""
+    opponent a random pool team (no mirrors). ``pins`` (2026-10-05 B5b) ``{name: team}``: that opponent ALWAYS plays
+    its pinned team (a frozen net on the team it was trained on — d39 / g18 on the served team) against the same
+    candidate side. ``prefix`` = the result-key group (``panel:`` / ``heldout:``)."""
     from v_dance.eval.gauntlet import canonical_own_team, own_team_matchups, team_matchups
     k = max(1, int(games_per_pairing))
     n_pairs = max(1, int(battles_per_opponent) // k)
@@ -73,9 +75,10 @@ def build_panel_specs(panel: dict, team_pool, battles_per_opponent: int, *, matc
     specs: List[EvalSpec] = []
     uid = int(uid_start)
     for name, ckpt in panel.items():
+        pin = (pins or {}).get(name)
         for team_a, team_b, n in pairs:
             uid += 1
-            specs.append(EvalSpec(PANEL_PREFIX + str(name), team_a, team_b, n * k, uid, gen,
+            specs.append(EvalSpec(prefix + str(name), team_a, pin or team_b, n * k, uid, gen,
                                   opp_ckpt=str(ckpt)))
     return specs
 
@@ -194,8 +197,8 @@ def _build_eval_players_real(candidate, prev_best, team_chooser, spec: EvalSpec,
     model_name, opp_name = eval_account_names(spec.kind, uid, salt=gen_salt(spec.gen))
     # task E: file the saved replay under eval/<kind>/ (scripted) or eval/league/ (gen-vs-gen),
     # named gen<N>_vs_<kind|genM>; the live spectate JSON stays flat in live_dir (dashboard).
-    if spec.opp_ckpt:                                  # PANEL: a fixed checkpoint opponent
-        subdir, label = "panel", f"gen{_ckpt_gen(candidate)}_vs_{spec.kind[len(PANEL_PREFIX):]}"
+    if spec.opp_ckpt:                                  # PANEL / HELD-OUT: a fixed checkpoint opponent
+        subdir, label = "panel", f"gen{_ckpt_gen(candidate)}_vs_{spec.kind.split(':', 1)[-1]}"
     else:
         subdir, label = eval_replay_routing(spec.kind, _ckpt_gen(candidate),
                                             opp_ref=(prev_best if spec.kind == "prev_best" else None))
@@ -250,7 +253,9 @@ def eval_with_pool(candidate, *, opponents, team_pool, battles_per_opponent: int
                    live_dir=None, save_replays: bool = False, generation: int = 0, ports=None,
                    own_team=None, panel: Optional[dict] = None, panel_battles: int = 0,
                    panel_team_pool=None, panel_games_per_pairing: int = 4, panel_own_team=None,
-                   candidate_team_chooser=None):
+                   candidate_team_chooser=None, panel_pins: Optional[dict] = None,
+                   heldout: Optional[dict] = None, heldout_battles: int = 0, heldout_own_team=None,
+                   heldout_pins: Optional[dict] = None):
     """Multiprocess analogue of ``gauntlet.run_gauntlet`` (task #19). Pre-validates the candidate
     (+ prev_best) load LOUDLY in main, plans + partitions the gauntlet descriptors, ships them to
     the pool via the injected ``submit_fn`` (``pool.submit(payloads, worker_fn=eval_worker)``), and
@@ -271,8 +276,18 @@ def eval_with_pool(candidate, *, opponents, team_pool, battles_per_opponent: int
         specs += build_panel_specs(panel, panel_team_pool or team_pool, int(panel_battles),
                                    matchup_seed=matchup_seed, gen=generation,
                                    uid_start=max((s.uid for s in specs), default=0),
-                                   games_per_pairing=panel_games_per_pairing, own_team=panel_own_team)
+                                   games_per_pairing=panel_games_per_pairing, own_team=panel_own_team,
+                                   pins=panel_pins)
         panel_kinds = [PANEL_PREFIX + str(n) for n in panel]
+    if heldout and int(heldout_battles) > 0:          # 2026-10-05 B5b: the held-out panel, its own key group
+        for p in heldout.values():
+            model_io.load_bc_policy(str(p))
+        specs += build_panel_specs(heldout, panel_team_pool or team_pool, int(heldout_battles),
+                                   matchup_seed=matchup_seed + 7_000_000, gen=generation,
+                                   uid_start=max((s.uid for s in specs), default=0),
+                                   games_per_pairing=panel_games_per_pairing, own_team=heldout_own_team,
+                                   pins=heldout_pins, prefix=HELDOUT_PREFIX)
+        panel_kinds += [HELDOUT_PREFIX + str(n) for n in heldout]
     if candidate_team_chooser:                       # 2026-10-03: the candidate plays with ITS picker (the pair)
         model_io.load_team_chooser(str(candidate_team_chooser))   # a broken picker fails LOUD in main
         for s in specs:
