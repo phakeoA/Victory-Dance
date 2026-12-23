@@ -229,7 +229,7 @@ The property that makes the whole thing trustworthy is **train/serve parity**: t
 
 ### On the ladder — Regulation M-C (October 2026)
 
-Every model that served on the M-C ladder, measured the same way — the ladder performance rating over its own games (§6):
+The main models in the chain on the M-C ladder, all measured the same way — the ladder performance rating over its own games (§6):
 
 | Model | How it was trained | Ladder games | Performance rating |
 |---|---|---|---|
@@ -240,7 +240,7 @@ Every model that served on the M-C ladder, measured the same way — the ladder 
 | `rewardv2_g18` | + reward v2 (field-control credit + loss margin) | 2,113 | **1408 ± 8** |
 | `bundle_g37` | + official damage calculator, held-out panel, league exploiters | 1,915 | **1410 ± 8** |
 
-The last three are level within the error and share the ladder games equally; the numbers above cover 13,000+ recorded games up to October 7, 2026.
+The last three are level within the error and share the ladder games equally; the table covers 8,939 rated games up to October 7, 2026.
 
 - **Top 500 twice** — seen at **#172** (Elo 1679), session peak Elo **1744**. Because the ladder Elo swings ~±60 around the true level, those were streaks above a ~1410 player — staying there is the next goal (see the last section).
 - **Like for like**, against opponents rated 1300–1500: `megahold_d39` won **51.4%** of 1,464 games, the behavior-cloned model 44.7% of 161.
