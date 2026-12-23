@@ -11,6 +11,7 @@ build/
 creds
 *.xlsx
 *.txt
+!/requirements.txt
 suspect_decisions.py
 teams/teams
 data/smogon_stats_cache

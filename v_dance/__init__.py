@@ -47,4 +47,8 @@ if _sys.platform == "win32":
     except Exception:  # pragma: no cover - extremely defensive (always present on win32)
         pass
 
+for _stream in (_sys.stdout, _sys.stderr):
+    if hasattr(_stream, "reconfigure") and "utf" not in (getattr(_stream, "encoding", "") or "").lower():
+        _stream.reconfigure(errors="replace")
+
 __version__ = "0.1.0"

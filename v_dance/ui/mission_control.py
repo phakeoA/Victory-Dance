@@ -31,6 +31,7 @@ import re
 import os
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -47,7 +48,7 @@ _REPO = Path(__file__).resolve().parents[2]
 _ENV_PATH = _REPO / ".env"
 _LOGS_DIR = _REPO / "artifacts" / "logs"
 _HTML_PATH = Path(__file__).resolve().parent / "static" / "mission_control" / "mission_control.html"
-_PY = str(_REPO / ".venv" / "Scripts" / "python.exe")
+_PY = str(_REPO / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python"))
 _FORMATS_REGISTRY = _REPO / "data" / "regulations" / "vod_parser_format_names.json"
 _MODEL_IO = _REPO / "v_dance" / "play" / "model_io.py"
 _BC_CKPT_ROOT = _REPO / "ai_train_scripts" / "BC_model"

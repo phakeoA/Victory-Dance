@@ -4,7 +4,7 @@
 
 **A deep-learning agent that plays competitive VGC doubles Pokémon on [Pokémon Showdown](https://pokemonshowdown.com/).** It starts from behavior cloning on ~86,000 human battles, is improved by offline advantage weighting, and is then trained by **self-play reinforcement learning** — PPO in a league that includes behavior-cloned human opponents — with its team-preview network learning in the same loop. It plays the live ladder through a browser transport and records and measures every game.
 
-On the **Regulation M-C** ladder the self-play-trained model reached the **top 500 twice** in October 2026 (seen at **#172**, Elo 1679; session peak Elo 1744), and lifted the bot's ladder performance rating from **~1240** (the behavior-cloned model) to **~1460**.
+On the **Regulation M-C** ladder the self-play-trained model reached the **top 500 twice** in October 2026 (seen at **#172**, Elo 1679; session peak Elo 1744), and lifted the bot's ladder performance rating from **~1240** (the behavior-cloned model) to **~1410**, measured over thousands of rated games against humans.
 
 Format: **Gen 9 "Pokémon Champions" VGC 2026** doubles — **Regulation M-C** on the live ladder (M-A and M-B before it). Mega Evolution is legal in this format; Terastallization is disabled by the mod.
 
@@ -167,7 +167,9 @@ The shipped battle net and team picker come out of a **self-play PPO league** (`
 - **Drills.** The opponent pool can over-sample the matchups the ladder punishes (e.g. Rillaboom, Mega Raichu, Archaludon rain), make non-learning opponents play for the field (switch their weather or terrain setter back in), and report a per-generation scoreboard for those matchups.
 - **Mega-hold exploration.** Holding a Mega for a few turns (say, Mega Tyranitar re-setting sand after the opponent's rain) needs several unlikely choices in a row, so self-play rarely discovers it. The learner sometimes decides *at game level* to hold — only for Megas where waiting can pay (a field-setting Mega ability, a guarding base ability the Mega loses, a type change) — and the forced steps are importance-weighted so the gradient stays unbiased.
 - **The team picker learns in the loop.** The learner picks its four with the picker and explores; after each generation the picker takes a PPO-clip step on its set and lead choices with a leave-one-out baseline per matchup and a KL anchor to its start. Every saved checkpoint is a **(battle net, picker) pair** that is trained, evaluated and served together.
-- **Reward.** Terminal ±1, discounted, read from Showdown's result. Nothing the agent does to its own side is ever rewarded or penalized — sacrifices, Protect, self-damage are priced only by whether the game is won. An opt-in **reward v2** (`--reward-v2`, October 2026, under test) adds a small loss margin (their Pokémon knocked out, on losses only — every loss still sits ≥ 1.75 below every win) and a potential-based weather/terrain-control credit that telescopes, so it can speed up learning field control without changing which policy is best.
+- **Reward.** Terminal ±1, discounted, read from Showdown's result. Nothing the agent does to its own side is ever rewarded or penalized — sacrifices, Protect, self-damage are priced only by whether the game is won. An opt-in **reward v2** (`--reward-v2`, October 2026) adds a small loss margin (their Pokémon knocked out, on losses only — every loss still sits ≥ 1.75 below every win) and a potential-based weather/terrain-control credit that telescopes, so it can speed up learning field control without changing which policy is best.
+- **Exact damage numbers (opt-in).** `--damage-calc` feeds the encoder from the official Smogon damage calculator (`tools/damage_calc`, a Node sidecar) instead of the hand-written formula, so stat stages count. Each checkpoint records which numbers it was trained on and is always served with the same ones.
+- **Held-out panel and league exploiters.** `--heldout-panel` scores every generation against opponents the run never trains on, and keeps the best three for a longer re-test; exploiters trained against the current model join the league as opponents.
 - **Preflight.** Before any long run, a shrunk 3-generation run plus a resume exercises every code path (every opponent kind, promotion, the picker update, saving) and aborts on failure.
 
 On one desktop (Ryzen 9 5900X, RTX 3070 Ti, 32 GB) a run of 40 generations × 1,000 games takes ~4.5 hours.
@@ -234,11 +236,15 @@ Every model that served on the M-C ladder, measured the same way — the ladder 
 | `era2` | behavior cloning + offline advantage weighting | 639 | 1237 ± 14 |
 | `lg2_g50` | self-play league with behavior-cloned human opponents | 1,158 | 1243 ± 11 |
 | `tploop_g39` | + the team picker training in the loop | 862 | 1401 ± 12 |
-| **`megahold_d39`** (shipped) | + drills on the ladder's worst matchups + Mega-hold exploration | **1,008** | **1439 ± 12** (1459 ± 12 once a reconnect bug was fixed) |
+| `megahold_d39` | + drills on the ladder's worst matchups + Mega-hold exploration | 2,252 | **1410 ± 8** |
+| `rewardv2_g18` | + reward v2 (field-control credit + loss margin) | 2,113 | **1408 ± 8** |
+| `bundle_g37` | + official damage calculator, held-out panel, league exploiters | 1,915 | **1410 ± 8** |
 
-- **Top 500 twice** — seen at **#172** (Elo 1679), session peak Elo **1744**. Because the ladder Elo swings ~±60 around the true level, those were streaks above a ~1460 player — staying there is the next goal (see the last section).
-- **Like for like**, against opponents rated 1300–1500: the shipped pair won **53.8%** of 621 games, the previous one 50.0% of 644.
-- **Head-to-head against the behavior-cloned model** in local self-play (400-game blocks): the shipped pair wins **88%** with its own team and **60%** when both sides draw random teams from the pool — and its worst ladder matchups of the previous generation, Rillaboom and Mega Raichu teams, rose from 66% to 88% and from 76% to 94%.
+The last three are level within the error and share the ladder games equally; the numbers above cover 13,000+ recorded games up to October 7, 2026.
+
+- **Top 500 twice** — seen at **#172** (Elo 1679), session peak Elo **1744**. Because the ladder Elo swings ~±60 around the true level, those were streaks above a ~1410 player — staying there is the next goal (see the last section).
+- **Like for like**, against opponents rated 1300–1500: `megahold_d39` won **51.4%** of 1,464 games, the behavior-cloned model 44.7% of 161.
+- **Head-to-head against the behavior-cloned model** in local self-play (400-game blocks): `megahold_d39` wins **88%** with its own team and **60%** when both sides draw random teams from the pool — and its worst ladder matchups of the previous generation, Rillaboom and Mega Raichu teams, rose from 66% to 88% and from 76% to 94%.
 
 ### Earlier — the behavior-cloning era (Regulations M-A / M-B)
 
@@ -280,7 +286,7 @@ Victory-Dance/
 │   ├── rl/                 # PPO core: schema, collector, store, reward, GAE, actor-critic, trainer
 │   ├── selfplay/           # the league: generation loop, gates, clones, drills, Mega-hold,
 │   │                       #   picker in the loop, multiprocess collection, preflight, exploiter
-│   ├── ladder/             # learning from ladder games (recorder, update; paused)
+│   ├── ladder/             # learning from ladder games (recorder, update; paused), top-500 tracker
 │   ├── play/               # the serve core: model_io, player, vgc_base, adapt_rules, dossiers, bandit
 │   ├── online/             # the ladder bot, its control panel, the send gate, the browser transport
 │   ├── eval/               # rulers, human-benchmark report, gauntlet + Elo, panel eval, leak reports, probes
@@ -288,6 +294,7 @@ Victory-Dance/
 │   └── ui/                 # Mission Control :8990, dashboard :5175, team builder :5174 + static/ assets
 ├── teams/Champions/        # team pastes per regulation (every harness discovers them)
 ├── data/                   # dex data, Pikalytics usage, prepared training corpora
+├── tools/                  # damage-calculator sidecar, import and rating-chart helpers
 ├── tests/                  # pytest suite: byte-parity, legality, QA gates, unit tests
 ├── ai_train_scripts/       # model checkpoints (local only — not in the repository)
 └── artifacts/              # run logs, benchmark records, dossiers, replays (local only)
@@ -306,14 +313,35 @@ Every harness auto-discovers the pool under `teams/Champions/`, so a new file is
 
 ## Setup: playing locally
 
-**Prerequisites:** Python 3.11+ (venv recommended), Node.js, and a local Pokémon Showdown checkout that includes the Champions-format mod (exact pinned commits for Showdown and poke-env are in `PINS.md` — the encoder's enum-name mapping and the format both depend on them). Model checkpoints are **not** part of the repository: train your own or point the flags below at checkpoints you have. The quickest path to *any* of the workflows below — play, train, evaluate — is **Mission Control** (`python -m v_dance.ui.mission_control`); the explicit commands are given here so you know what each button runs.
+**Prerequisites:** Python 3.12, Node.js 22.18+, and a local Pokémon Showdown checkout that includes the Champions-format mod. Showdown is pinned below and poke-env in `requirements.txt`; the encoder's enum-name mapping and the format both depend on those exact versions. Model checkpoints are **not** part of the repository: train your own or point the flags below at checkpoints you have. The quickest path to *any* of the workflows below — play, train, evaluate — is **Mission Control** (`python -m v_dance.ui.mission_control`); the explicit commands are given here so you know what each button runs.
 
 ```bash
-# 1. install the package + the pinned server
+git clone https://github.com/phakeoA/Victory-Dance.git
+cd Victory-Dance
+
+# 1. Python environment (Windows: source .venv/Scripts/activate in Git Bash)
+python -m venv .venv
+source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cu132    # or .../whl/cpu without an NVIDIA GPU
+pip install -r requirements.txt
 pip install -e .
+python -m playwright install chromium
+
+# 2. the pinned Showdown server
 git clone https://github.com/smogon/pokemon-showdown.git
-cd pokemon-showdown && git checkout <commit from PINS.md> && npm install && cd ..
+cd pokemon-showdown
+git checkout a5df8274e85b0889bf2a9b3422a08b39732374fc
+npm install
+cd ..
+
+# 3. optional: the official damage calculator
+cd tools/damage_calc && npm ci && cd ../..
+
+# 4. check the installation
+pytest tests -q
 ```
+
+`bash setup.sh` does steps 1 and 2 in one go on Windows (Git Bash).
 
 Teams live in `teams/Champions/<regulation>/` as Showdown paste files — drop any team you want the bot (or you) to use there; every harness discovers the pool automatically.
 
@@ -442,14 +470,13 @@ The current architecture is scar tissue from real failures. A selection, because
 
 **The imitation ceiling was real.** Behavior cloning trains the policy to reproduce the human action, so its optimum *is* the human policy in the data — and cloning a mixture of players converges to their **average**. This corpus averages ~1600 elo, and validation accuracy went flat at the full dataset. Advantage weighting and serve-time adaptation climbed a little above that mean, but no amount of same-quality data or bolted-on architecture moved it further.
 
-**Self-play got past it — on one desktop GPU.** The league in §5.3 is the lever datacenter-scale projects used, scaled down: behavior-cloned human opponents in place of a large population, a fixed panel in place of a sea of evaluators, and drills aimed at measured ladder leaks in place of brute-force coverage. It lifted the ladder performance rating by ~200 points over the behavior-cloned model and put the bot in the top 500.
+**Self-play got past it — on one desktop GPU.** The league in §5.3 is the lever datacenter-scale projects used, scaled down: behavior-cloned human opponents in place of a large population, a fixed panel in place of a sea of evaluators, and drills aimed at measured ladder leaks in place of brute-force coverage. It lifted the ladder performance rating by ~170 points over the behavior-cloned model and put the bot in the top 500.
 
-**The next wall: staying in the top 500.** In October 2026 the top-500 line on the M-C ladder sat at about **1605 Elo**, and the bot plays at about **1460**. Because the ladder Elo swings ~±60 around a player's level, the bot visits the top 500 on streaks; to sit above the line ~90% of the time it needs a level of ~**1670** — about **+215**. A leak review of 1,008 ladder games found that bringing every losing matchup (rain with Archaludon above all) up to the bot's own average would add only ~+30, so most of the remaining gain has to be **general strength**, not patched matchups. The candidate levers, roughly in order of cost:
+**The next wall: staying in the top 500.** In October 2026 the top-500 line on the M-C ladder sat at about **1615 Elo**, and the bot plays at about **1410**. Because the ladder Elo swings ~±60 around a player's level, the bot visits the top 500 on streaks; to sit above the line ~90% of the time it needs a level of ~**1680** — about **+270**. A leak review of 1,008 ladder games found that bringing every losing matchup (rain with Archaludon above all) up to the bot's own average would add only ~+30, so most of the remaining gain has to be **general strength**, not patched matchups. The candidate levers, roughly in order of cost:
 
-1. **Reward shaping that teaches what the ladder punishes** — the opt-in reward v2 (weather/terrain control credit + a loss margin) is under test now.
-2. **Higher-quality data** — top-cut / tournament / high-ladder replays raise the imitation prior the league starts from, at zero extra compute.
-3. **More and more diverse league opponents** — the clones were the change that made self-play transfer; more of them (and stronger ones) is the direct extension.
-4. **On-manifold search** — lookahead only helps if evaluation stays on the training distribution, which means a **learned** world model (MuZero-style), not the hand-built simulator that measurably *hurt* here. A large build.
-5. **Opponent modeling & adaptation** — beating strong humans partly by exploiting *their* predictability; the adaptation layer already does a little of this.
+1. **Higher-quality data** — top-cut / tournament / high-ladder replays raise the imitation prior the league starts from, at zero extra compute.
+2. **More and more diverse league opponents** — the clones were the change that made self-play transfer; more of them (and stronger ones) is the direct extension.
+3. **On-manifold search** — lookahead only helps if evaluation stays on the training distribution, which means a **learned** world model (MuZero-style), not the hand-built simulator that measurably *hurt* here. A large build.
+4. **Opponent modeling & adaptation** — beating strong humans partly by exploiting *their* predictability; the adaptation layer already does a little of this.
 
 **The hardware wall.** This entire project — training, self-play, evaluation — runs on a **single RTX 3070 Ti (8 GB VRAM) + 32 GB RAM, one heavy run at a time, on a Windows workstation.** That budget shaped every decision in this README: the 2.4M-parameter net, the streaming memmap loader, multiprocess self-play on CPU with the PPO update on the GPU, and league runs sized to finish overnight. For contrast, the approaches that reach or approach superhuman play were datacenter-scale: VGC-Bench's PPO league used 8×A40 GPUs (and still produced ~100%-exploitable agents), and AlphaStar / OpenAI Five ran on large clusters for weeks.

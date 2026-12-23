@@ -1,0 +1,41 @@
+# =============================================================================
+# Victory-Dance VGC Bot — Python Dependencies
+# =============================================================================
+# Install (inside .venv) via:
+#   pip install -r requirements.txt
+#
+# NOTE: PyTorch is intentionally excluded here.
+# It must be installed separately with its custom index-url (done by setup.sh):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+# =============================================================================
+
+# --- Core battle engine ---
+# PINNED to the exact tested commit (installed from git, NOT PyPI — poke-env 0.16.1 @
+# this commit, master 2026-09-18; bumped 2026-09-29 from a8810da (B5), before that a6e4f67 / 0.15.0). poke-env owns the
+# Showdown battle-protocol handling, so a version bump can silently change behaviour: re-verify
+# the full suite + a live smoke before changing this. (Pair with the pinned Showdown
+# SHA in setup.sh.) Package manager since 2026-09-04 = uv (pip-compatible, self-updating):
+#   uv pip install --python .venv/Scripts/python.exe "poke-env @ git+https://github.com/hsahovic/poke-env.git@<sha>"
+poke-env @ git+https://github.com/hsahovic/poke-env.git@7ff6212e4e738efd46f1ea52035b37a8bba1e386
+
+# --- Numerics ---
+numpy==2.4.6
+
+# --- Scraping (Pikalytics data pipeline) ---
+crawl4ai>=0.8.0
+
+# --- Networking / async ---
+aiohttp>=3.9.0
+requests>=2.33.0
+
+# --- Team builder backend ---
+flask>=3.0.0
+flask-cors>=4.0.0
+
+# --- Config / environment ---
+python-dotenv>=1.0.0
+
+# --- Dev tooling ---
+pytest>=8.0.0
+black>=24.0.0
+flake8>=7.0.0

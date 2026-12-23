@@ -25,13 +25,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Cache pinned Pokémon Showdown (dex data source)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: pokemon-showdown
-          key: pokemon-showdown-4880d3693580bd33652797cf31179c6fcdf87e50
+          key: pokemon-showdown-a5df8274e85b0889bf2a9b3422a08b39732374fc
 
       - name: Fetch pinned Pokémon Showdown if not cached
         run: |
@@ -39,11 +39,11 @@ jobs:
             git init -q pokemon-showdown
             cd pokemon-showdown
             git remote add origin https://github.com/smogon/pokemon-showdown.git
-            git fetch -q --depth 1 origin 4880d3693580bd33652797cf31179c6fcdf87e50
+            git fetch -q --depth 1 origin a5df8274e85b0889bf2a9b3422a08b39732374fc
             git checkout -q FETCH_HEAD
           fi
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -60,4 +60,10 @@ jobs:
           pip install -e .
 
       - name: Run test suite
-        run: pytest tests/ -q
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest tests/ -q -rfE --tb=short 2>&1 | tee pytest.log && exit 0
+          msg=$(grep -E '^(FAILED|ERROR|E  )' pytest.log | cut -c1-220 | tail -n 60 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Failing tests::$msg"
+          exit 1

@@ -1,11 +1,10 @@
 #!/bin/bash
 # =============================================================================
-# ShowdownProject Environment Setup Script
-# Run this from Git Bash inside D:\ShowdownProject\Victory-Dance
+# Victory-Dance environment setup
+# Run this from Git Bash in the repository root
 # Usage: bash setup.sh
 #
 # Stack: poke-env (Showdown client) + PyTorch (policy/value network)
-#        + MCTS layer (Phase 2)
 # =============================================================================
 
 # NOTE: We intentionally do NOT use "set -e" here because some steps
@@ -31,16 +30,10 @@ header() { echo -e "\n${BLUE}========================================${NC}";
 # =============================================================================
 header "Checking Location"
 
-EXPECTED_DIR="/d/ShowdownProject/Victory-Dance"
 CURRENT_DIR=$(pwd)
 
-if [[ "$CURRENT_DIR" != "$EXPECTED_DIR" ]]; then
-    warn "Expected: $EXPECTED_DIR"
-    warn "Current:  $CURRENT_DIR"
-    read -p "Continue anyway? (y/n): " confirm
-    if [[ "$confirm" != "y" ]]; then
-        error "Aborted. Navigate to D:\\ShowdownProject\\Victory-Dance and rerun."
-    fi
+if [[ ! -f "pyproject.toml" || ! -d "v_dance" ]]; then
+    error "Run this from the Victory-Dance repository root (current: $CURRENT_DIR)."
 fi
 
 log "Working directory: $CURRENT_DIR"
@@ -517,7 +510,7 @@ fi
 header "Installing Remaining Dependencies"
 
 if [[ ! -f "requirements.txt" ]]; then
-    error "requirements.txt not found. Make sure it lives next to setup.sh in D:\\ShowdownProject\\Victory-Dance."
+    error "requirements.txt not found. Make sure it lives next to setup.sh."
 fi
 
 log "Installing from requirements.txt..."
@@ -564,36 +557,15 @@ if [[ -f ".env" ]]; then
     log ".env already exists. Skipping."
 else
     cat > .env << 'EOF'
-# =============================================
-# ShowdownProject Bot Configuration
-# DO NOT COMMIT THIS FILE
-# =============================================
-
-# Pokemon Showdown Connection
-WEBSOCKET_URI=wss://sim.smogon.com/showdown/websocket
-PS_USERNAME=YourBotUsername
-PS_PASSWORD=YourBotPassword
+# Victory-Dance bot configuration. DO NOT COMMIT THIS FILE.
+PS_USERNAME=YourRegisteredAccount
+PS_PASSWORD=
 PS_AVATAR=cynthia
-
-# Battle Config
-POKEMON_FORMAT=gen9championsvgc2026regmb
-REGULATION=reg_mb
-TEAM_NAME=regma_team1
-
-# Bot Mode: ACCEPT_CHALLENGE | LADDER | CHALLENGE_USER
-BOT_MODE=ACCEPT_CHALLENGE
-TARGET_USERNAME=
-
-# AI Config
-# PHASE: heuristic | nn | mcts
-# Start with heuristic, swap to nn once network is trained, mcts for Phase 2
-AI_PHASE=heuristic
-MCTS_ROLLOUTS=800
-MCTS_TIME_LIMIT_SEC=8
-MODEL_CHECKPOINT=models/latest.pt
-
-# Logging
-LOG_LEVEL=INFO
+PS_CLIENT_URL=https://play.pokemonshowdown.com
+VDANCE_BATTLE_FORMAT=gen9championsvgc2026regmc
+VD_DEFAULT_TEAM=Baltimore_Sand_Psy
+# VD_BATTLE_CKPT=ai_train_scripts/BC_model/<checkpoint>/battle_base.pt
+# VD_TP_CKPT=ai_train_scripts/teamPreview_model/<checkpoint>/teampreview_sbda.pt
 EOF
     warn ".env created — fill in PS_USERNAME and PS_PASSWORD before running."
 fi

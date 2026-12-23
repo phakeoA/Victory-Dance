@@ -29,7 +29,7 @@ def test_card_defaults_build_the_verified_command_and_the_choices_map_to_flags()
     assert e["cat"] == "train" and e["bot_down"] is True and not e.get("heavy")   # launchable, one click
     assert e["module"] == "v_dance.ladder.ppo_update" and not e.get("script")   # a package module since 2026-09-10
     argv = mc._build_argv(e, {}, [], _NO_CKPTS)
-    assert argv[0].endswith("python.exe") and argv[1:4] == ["-X", "utf8", "-u"]
+    assert argv[0] == mc._PY and argv[1:4] == ["-X", "utf8", "-u"]
     assert argv[4:6] == ["-m", "v_dance.ladder.ppo_update"]
     # == .venv/Scripts/python.exe -m v_dance.ladder.ppo_update --run-gates --register --base learning
     #    --days 1 --actor-lr 1e-3 --epochs 4   (the USER's 2026-09-04 command; --min-steps 200 = the default)
